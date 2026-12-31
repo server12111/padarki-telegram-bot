@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from getpass import getpass
+from itertools import zip_longest
 from secrets import randbelow
 from threading import Event, Thread
 from urllib.parse import urlencode
@@ -13,7 +14,7 @@ from urllib.parse import urlencode
 from admin import Admin, STATUS, button
 from api import (
     ApiError, Telegram, confirm_telegram_memberships, inspect_sponsors,
-    reset_tgrass_offers, sponsor_report, tgrass_accessible,
+    reset_tgrass_offers, sponsor_action, sponsor_report, tgrass_accessible,
 )
 from broadcast import run_mailings
 from settings import BUTTONS, BUTTON_ICONS, GIFT_EMOJIS, ROOT, SERVICES, data_directory, load_env, valid_id
@@ -250,7 +251,7 @@ class GiftBot:
                     LOG.info("Tgrass %s", "подключён" if ready else "временно недоступен")
                     self.tgrass_ready = ready
         now = time.monotonic()
-        if key and self.admins and now >= self.tgrass_probe_after:
+        if key and self.admins and not self.tgrass_ready and now >= self.tgrass_probe_after:
             self.tgrass_probe = (key, worker.submit(tgrass_accessible, min(self.admins), key))
             self.tgrass_probe_after = now + TGRASS_CHECK_INTERVAL
 
@@ -266,11 +267,20 @@ class GiftBot:
     def live_sponsor_report(self, user, enabled, tracked=()):
         setup = {name: config for name, config in enabled.items()
                  if name != "tgrass" or self.tgrass_ready is not False or self.tgrass_key != config[0]}
-        report = sponsor_report(user, setup, tracked, optional={"tgrass"})
+        report = sponsor_report(user, setup, tracked)
+        if "tgrass" in enabled and "tgrass" not in setup:
+            report.errors.append(SERVICES["tgrass"])
         if "tgrass" in report.unavailable:
             LOG.info("Tgrass временно недоступен")
             self.tgrass_key = setup["tgrass"][0]
             self.tgrass_ready = False
+            self.tgrass_probe = None
+            self.tgrass_probe_after = time.monotonic() + TGRASS_CHECK_INTERVAL
+        elif "tgrass" in report.responded and not self.tgrass_active():
+            LOG.info("Tgrass подключён")
+            self.tgrass_key = setup["tgrass"][0]
+            self.tgrass_ready = True
+            self.tgrass_probe = None
         return report
 
     def next_tgrass_offers(self, user, configuration, report, verified_rows):
@@ -296,8 +306,10 @@ class GiftBot:
     @staticmethod
     def sponsor_rows(offers):
         icon, fallback = BUTTON_ICONS["link"]
+        grouped = ([item for item in offers if item.provider == service] for service in SERVICES)
+        ordered = [item for pair in zip_longest(*grouped) for item in pair if item is not None]
         buttons = [{"text": item.label, "url": item.url, "icon_custom_emoji_id": icon, "_fallback": fallback}
-                   for item in offers]
+                   for item in ordered]
         return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
 
     @staticmethod
@@ -366,9 +378,9 @@ class GiftBot:
         rows.append(self.back())
         shown = self.show_sponsor_screen(uid, message + progress, rows, legacy_message_id=edit_message_id)
         if shown:
-            shown_links = {item.url for item in pending}
+            shown_actions = {sponsor_action(item.url) for item in pending}
             offered = [(item.provider, item.key, item.resource, item.url) for item in (*report.offers, *additional)
-                       if item.needs_action and item.url in shown_links and item.key and item.resource]
+                       if item.needs_action and item.key and item.resource and sponsor_action(item.url) in shown_actions]
             if offered:
                 self.store.record_referral_offers(uid, offered, (), excluded_providers=blocked)
 

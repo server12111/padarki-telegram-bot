@@ -134,6 +134,15 @@ def sponsor_identities(resource, url):
     return {resource, sponsor_alias(url), url} - {""}
 
 
+def sponsor_start_link(url):
+    query = parse_qs(urlsplit(url).query)
+    return any(key in query for key in ("start", "startapp", "startgroup"))
+
+
+def sponsor_action(url):
+    return url if sponsor_start_link(url) else sponsor_alias(url) or url
+
+
 def distinct_sponsor_count(resources):
     groups = []
     for resource, url in resources:
@@ -173,15 +182,13 @@ class SponsorReport:
         for offer in (*self.offers, *additional):
             if not offer.needs_action or (provider is not None and offer.provider != provider):
                 continue
-            query = parse_qs(urlsplit(offer.url).query)
-            deep_link = any(key in query for key in ("start", "startapp", "startgroup"))
+            deep_link = sponsor_start_link(offer.url)
             if deep_link:
                 if (offer.provider, offer.key) in verified_actions or offer.url in verified_links:
                     continue
             elif seen & sponsor_identities(offer.resource, offer.url):
                 continue
-            identity = offer.url if deep_link else sponsor_alias(offer.url) or offer.url
-            unique.setdefault(identity, offer)
+            unique.setdefault(sponsor_action(offer.url), offer)
         return list(unique.values())
 
     def links(self):
@@ -315,7 +322,7 @@ def provider_report(provider, user, key, limit, tracked):
     return offers, proof, None
 
 
-def sponsor_report(user, enabled, tracked=(), *, optional=()):
+def sponsor_report(user, enabled, tracked=()):
     report = SponsorReport([], [], [])
     if not enabled:
         return report
@@ -343,7 +350,7 @@ def sponsor_report(user, enabled, tracked=(), *, optional=()):
                 problem = f"{SERVICES[name]} · HTTP {error.code}{detail}" if error.code else SERVICES[name]
             except (SponsorError, KeyError, TypeError, AttributeError, ValueError):
                 problem = SERVICES[name]
-            if problem and name not in optional:
+            if problem:
                 report.errors.append(problem)
     return report
 
@@ -359,8 +366,7 @@ def confirm_telegram_memberships(telegram, uid, tracked):
     for row in tracked:
         resource = row["resource"]
         alias = sponsor_alias(row["url"])
-        query = parse_qs(urlsplit(row["url"]).query)
-        if alias.startswith("folder:") or any(key in query for key in ("start", "startapp", "startgroup")):
+        if alias.startswith("folder:") or sponsor_start_link(row["url"]):
             continue
         if re.fullmatch(r"id:-[1-9][0-9]{1,15}", resource):
             chat_id = int(resource[3:])

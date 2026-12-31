@@ -387,9 +387,28 @@ class Admin:
                 self.store.set_state(uid, {"type": "gift_admin", "gift": gift_id, "field": field})
                 self.bot.send(uid, f"{name}\n\n{prompt}", [[button("‹ К карточке", f"a:gift_cfg:{gift_id}")]])
         elif command == "sponsors":
-            rows = [[button(f"{name} · {'вкл' if cfg['on_' + service] else 'выкл'}", f"a:svc:{service}")]
-                    for service, name in SERVICES.items()]
-            self.bot.send(uid, "Сервисы обязательной подписки", [*rows, self.back()])
+            rows = []
+            for service, name in SERVICES.items():
+                status = "вкл" if cfg[f"on_{service}"] else "выкл"
+                if not self.bot.service_key(service):
+                    status = "нужен ключ"
+                rows.append([button(f"{name} · {status}", f"a:svc:{service}")])
+            if not all(cfg[f"on_{service}"] for service in SERVICES):
+                rows.append([button("Включить оба сервиса", "a:sponsors_enable", "primary")])
+            self.bot.send(uid, "Сервисы обязательной подписки\n\nЗадания обоих сервисов идут в одном списке.",
+                          [*rows, self.back()])
+        elif command == "sponsors_enable":
+            missing = [service for service in SERVICES if not self.bot.service_key(service)]
+            if missing:
+                rows = [item for service in missing for item in self.fields(f"key_{service}")]
+                self.bot.send(uid, "Добавь ключи сервисов, чтобы включить оба.",
+                              [*rows, [button("‹ К сервисам", "a:sponsors")]])
+                return
+            with self.store.transaction():
+                for service in SERVICES:
+                    self.store.configure(f"on_{service}", True)
+            self.bot.send(uid, "Оба сервиса включены в настройках. Они будут проверяться при входе по реферальной ссылке.",
+                          [[button("‹ К сервисам", "a:sponsors")]])
         elif command == "svc" and arg in SERVICES:
             enabled = cfg[f"on_{arg}"]
             description = SERVICES[arg]
@@ -417,7 +436,7 @@ class Admin:
                 self.store.configure(f"on_{arg}", not cfg[f"on_{arg}"])
                 message = "Сохранено."
                 if arg == "tgrass" and not cfg[f"on_{arg}"]:
-                    message = "Автоподключение включено. Бот проверяет доступ к Tgrass каждые 5 минут."
+                    message = "Автоподключение включено. Пока Tgrass недоступен, бот повторяет проверку каждые 5 минут."
                 self.bot.send(uid, message, [[button("К сервису", f"a:svc:{arg}")], self.back()])
         elif command == "probe" and arg in SERVICES:
             links, errors = self.bot.sponsors(user, [arg])
