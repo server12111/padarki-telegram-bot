@@ -75,6 +75,10 @@ class Store:
                 offer TEXT NOT NULL, resource TEXT NOT NULL, url TEXT NOT NULL,
                 confirmed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guest, provider, offer)
             );
+            CREATE TABLE IF NOT EXISTS referral_tgrass_refresh (
+                guest INTEGER PRIMARY KEY REFERENCES referrals(guest),
+                last_offer_count INTEGER NOT NULL DEFAULT 0, next_try INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS referral_spends (
                 guest INTEGER PRIMARY KEY REFERENCES referrals(guest), order_id TEXT NOT NULL REFERENCES orders(id)
             );
@@ -272,6 +276,23 @@ class Store:
         return self.db.execute("""
             SELECT * FROM referral_offers WHERE guest=? AND confirmed=? ORDER BY rowid DESC LIMIT 90
         """, (guest, int(confirmed))).fetchall()
+
+    def tgrass_refresh_due(self, guest):
+        row = self.db.execute("""
+            SELECT COUNT(*) AS offer_count
+            FROM referral_offers AS o LEFT JOIN referral_tgrass_refresh AS r ON r.guest=o.guest
+            WHERE o.guest=? AND o.provider='tgrass' AND o.confirmed=1 AND COALESCE(r.next_try,0)<=?
+            GROUP BY o.guest HAVING COUNT(*)>COALESCE(r.last_offer_count,0)
+        """, (guest, int(time.time()))).fetchone()
+        return row["offer_count"] if row else 0
+
+    def settle_tgrass_refresh(self, guest, offer_count, *, retry_after=0):
+        self.db.execute("""
+            INSERT INTO referral_tgrass_refresh (guest, last_offer_count, next_try) VALUES (?, ?, ?)
+            ON CONFLICT(guest) DO UPDATE SET
+                last_offer_count=MAX(referral_tgrass_refresh.last_offer_count, excluded.last_offer_count),
+                next_try=excluded.next_try
+        """, (guest, 0 if retry_after else offer_count, int(time.time()) + retry_after if retry_after else 0))
 
     def record_referral_offers(self, guest, offered, confirmed, *, excluded_providers=()):
         with self.transaction():

@@ -163,15 +163,23 @@ class SponsorReport:
     confirmed: list
     restricted: list = field(default_factory=list)
     unavailable: set = field(default_factory=set)
+    responded: set = field(default_factory=set)
 
-    def pending_offers(self, *, verified=(), additional=()):
+    def pending_offers(self, *, verified=(), additional=(), provider=None):
         unique = {}
         seen = set().union(*(sponsor_identities(row["resource"], row["url"]) for row in verified))
+        verified_actions = {(row["provider"], row["offer"]) for row in verified}
+        verified_links = {row["url"] for row in verified}
         for offer in (*self.offers, *additional):
-            if not offer.needs_action or seen & sponsor_identities(offer.resource, offer.url):
+            if not offer.needs_action or (provider is not None and offer.provider != provider):
                 continue
             query = parse_qs(urlsplit(offer.url).query)
             deep_link = any(key in query for key in ("start", "startapp", "startgroup"))
+            if deep_link:
+                if (offer.provider, offer.key) in verified_actions or offer.url in verified_links:
+                    continue
+            elif seen & sponsor_identities(offer.resource, offer.url):
+                continue
             identity = offer.url if deep_link else sponsor_alias(offer.url) or offer.url
             unique.setdefault(identity, offer)
         return list(unique.values())
@@ -206,11 +214,12 @@ def botohub_tasks(user, key, limit):
     tasks = data.get("tasks")
     if not isinstance(tasks, list) or not tasks and not (data.get("completed") is True or data.get("skip") is True):
         raise SponsorError("BotoHub")
+    tasks = [task for task in tasks if isinstance(task, dict)]
     offers = [offer("botohub", task.get("url"), key=task.get("resource_id"),
                   resource=task.get("resource_id"), needs_action=task.get("completed") is False,
                   confirmed=task.get("completed") is True) for task in tasks]
     pending = [item for task, item in zip(tasks, offers) if task.get("completed") is False]
-    if any(not (item.needs_action or item.excluded) for item in pending):
+    if pending and not any(item.needs_action for item in pending) and not all(item.excluded for item in pending):
         raise SponsorError("BotoHub")
     if not pending and not (data.get("completed") is True or data.get("skip") is True):
         raise SponsorError("BotoHub")
@@ -241,9 +250,14 @@ def tgrass_accessible(admin_id, key):
 
 def tgrass_tasks(user, key, limit):
     data = tgrass_response(user, key, limit)
-    if data.get("status") not in TGRASS_STATUSES or data.get("is_fake") is True:
+    if data.get("is_fake") is True:
+        raise SponsorRestriction("Tgrass")
+    if data.get("status") not in TGRASS_STATUSES:
         raise SponsorError("Tgrass")
     items = data.get("offers", [])
+    if not isinstance(items, list):
+        raise SponsorError("Tgrass")
+    items = [item for item in items if isinstance(item, dict)]
     offers = [offer("tgrass", item.get("link"), key=item.get("offer_id"), resource=item.get("channel_id"),
                   name=item.get("name") or "", needs_action=item.get("subscribed") is False,
                   confirmed=item.get("subscribed") is True,
@@ -251,14 +265,13 @@ def tgrass_tasks(user, key, limit):
             for item in items]
     if data["status"] == "not_ok":
         pending = [offer for item, offer in zip(items, offers) if item.get("subscribed") is False]
-        if not pending or any(not (item.needs_action or item.excluded) for item in pending):
+        if not pending or (not any(item.needs_action for item in pending) and not all(item.excluded for item in pending)):
             raise SponsorError("Tgrass")
     return offers
 
 
-def refresh_tgrass_tasks(user, key, limit):
-    post("https://tgrass.space/reset_offers", {"tg_user_id": user["id"]}, "Tgrass", {"Auth": key}, timeout=4)
-    return tgrass_tasks(user, key, limit)
+def reset_tgrass_offers(uid, key):
+    post("https://tgrass.space/reset_offers", {"tg_user_id": uid}, "Tgrass", {"Auth": key}, timeout=4)
 
 
 TASKS = {"botohub": botohub_tasks, "tgrass": tgrass_tasks}
@@ -271,8 +284,10 @@ def verify_tgrass(user, key, tracked):
                         "Tgrass", {"Auth": key}, timeout=4)
         except ApiError as error:
             return None, error.code != 404
+        if data.get("is_fake") is True:
+            raise SponsorRestriction("Tgrass")
         status = data.get("status")
-        if status == "subscribed" and not data.get("is_fake"):
+        if status == "subscribed":
             return ("tgrass", row["offer"]), False
         return None, status not in {"subscribed", "not_subscribed", "user_not_found", "offer_not_found", "offer_expired"}
 
@@ -293,6 +308,8 @@ def provider_report(provider, user, key, limit, tracked):
             proof += found
             if error:
                 return offers, proof, SERVICES[provider]
+        except SponsorRestriction:
+            raise
         except (ApiError, SponsorError, KeyError, TypeError, AttributeError, ValueError):
             return offers, proof, SERVICES[provider]
     return offers, proof, None
@@ -314,9 +331,9 @@ def sponsor_report(user, enabled, tracked=(), *, optional=()):
                 offers, proof, problem = calls[name].result()
                 report.offers.extend(offers)
                 report.confirmed.extend(proof)
+                report.responded.add(name)
             except SponsorRestriction:
-                if name not in optional:
-                    report.restricted.append(SERVICES[name])
+                report.restricted.append(SERVICES[name])
             except ApiError as error:
                 if error.code in {401, 403}:
                     report.unavailable.add(name)

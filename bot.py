@@ -12,8 +12,8 @@ from urllib.parse import urlencode
 
 from admin import Admin, STATUS, button
 from api import (
-    ApiError, SponsorError, Telegram, confirm_telegram_memberships, inspect_sponsors,
-    refresh_tgrass_tasks, sponsor_report, tgrass_accessible,
+    ApiError, Telegram, confirm_telegram_memberships, inspect_sponsors,
+    reset_tgrass_offers, sponsor_report, tgrass_accessible,
 )
 from broadcast import run_mailings
 from settings import BUTTONS, BUTTON_ICONS, GIFT_EMOJIS, ROOT, SERVICES, data_directory, load_env, valid_id
@@ -273,6 +273,26 @@ class GiftBot:
             self.tgrass_ready = False
         return report
 
+    def next_tgrass_offers(self, user, configuration, report, verified_rows):
+        if "tgrass" not in report.responded:
+            return ()
+        verified_tgrass = [row for row in verified_rows if row["provider"] == "tgrass"]
+        if report.pending_offers(verified=verified_tgrass, provider="tgrass"):
+            return ()
+        uid = user["id"]
+        offer_count = self.store.tgrass_refresh_due(uid)
+        if not offer_count:
+            return ()
+        try:
+            reset_tgrass_offers(uid, configuration[0])
+        except ApiError as error:
+            delay = error.retry_after if error.code == 429 and error.retry_after else 60
+            self.store.settle_tgrass_refresh(uid, offer_count, retry_after=delay)
+            LOG.info("Не удалось обновить задания Tgrass (%s)", error)
+            return ()
+        self.store.settle_tgrass_refresh(uid, offer_count)
+        return self.live_sponsor_report(user, {"tgrass": configuration}).offers
+
     @staticmethod
     def sponsor_rows(offers):
         icon, fallback = BUTTON_ICONS["link"]
@@ -298,7 +318,6 @@ class GiftBot:
         tracked = [row for row in tracked if row["provider"] not in blocked]
         tracked_keys = {(row["provider"], row["offer"]) for row in tracked}
         confirmed = tracked_keys.intersection(report.confirmed)
-        tgrass_progress = any(provider == "tgrass" for provider, _ in confirmed)
         if checked:
             missing = [row for row in tracked if (row["provider"], row["offer"]) not in confirmed]
             confirmed.update(confirm_telegram_memberships(self.tg, uid, missing))
@@ -321,12 +340,9 @@ class GiftBot:
             self.menu(uid)
             return
         additional = ()
-        if checked and tgrass_progress and "tgrass" in enabled and not any(item.provider == "tgrass" for item in pending):
-            try:
-                additional = refresh_tgrass_tasks(user, *enabled["tgrass"])
-            except (ApiError, SponsorError, AttributeError, KeyError, TypeError, ValueError) as error:
-                LOG.info("Не удалось обновить задания Tgrass (%s)", type(error).__name__)
-            else:
+        if checked and "tgrass" in enabled:
+            additional = self.next_tgrass_offers(user, enabled["tgrass"], report, verified_rows)
+            if additional:
                 pending = report.pending_offers(verified=verified_rows, additional=additional)
         progress = f"\n\nДля зачёта приглашения подтверждено подписок: {verified}/{minimum}."
         if minimum > verified and checked and not deferred:
@@ -334,7 +350,7 @@ class GiftBot:
                 uid, f"short:{verified}:{minimum}", referral["owner"],
                 f"Реферал {name} пока не засчитан. Подтверждено подписок: {verified}/{minimum}.", target,
             )
-        if restricted and not pending and not errors and "tgrass" not in enabled:
+        if restricted and not pending and not errors and not (enabled.keys() - blocked):
             names = ", ".join(restricted)
             self.show_sponsor_screen(uid, f"{names} не выдал задания для этого аккаунта. "
                                      "Приглашение пока не засчитано." + progress,
