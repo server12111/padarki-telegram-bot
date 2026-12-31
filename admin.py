@@ -182,9 +182,10 @@ class Admin:
                     raise ValueError("Выбери отдельный канал для каждой роли.")
             if field.startswith("key_"):
                 service = field[4:]
-                effective = value or os.getenv(f"{service.upper()}_KEY", "")
-                active = self.bot.cfg[f"on_{service}"] if service != "tgrass" else self.bot.tgrass_active()
-                if active and effective != self.bot.service_key(service):
+                effective = value or os.getenv(f"{service.upper()}_KEY", "").strip()
+                current = self.bot.service_key(service)
+                active = bool(current) if service != "tgrass" else self.bot.tgrass_active()
+                if active and effective and effective != current:
                     _, errors = inspect_sponsors(msg["from"], {service: (effective, self.bot.cfg[f"limit_{service}"])})
                     if errors:
                         raise ValueError("Сервис не принял новый ключ. Текущий ключ продолжает работать.")
@@ -386,58 +387,23 @@ class Admin:
                 name, prompt = GIFT_FIELDS[field]
                 self.store.set_state(uid, {"type": "gift_admin", "gift": gift_id, "field": field})
                 self.bot.send(uid, f"{name}\n\n{prompt}", [[button("‹ К карточке", f"a:gift_cfg:{gift_id}")]])
-        elif command == "sponsors":
+        elif command in {"sponsors", "sponsors_enable"}:
             rows = []
             for service, name in SERVICES.items():
-                status = "вкл" if cfg[f"on_{service}"] else "выкл"
-                if not self.bot.service_key(service):
-                    status = "нужен ключ"
+                status = "ключ задан" if self.bot.service_key(service) else "нужен ключ"
                 rows.append([button(f"{name} · {status}", f"a:svc:{service}")])
-            if not all(cfg[f"on_{service}"] for service in SERVICES):
-                rows.append([button("Включить оба сервиса", "a:sponsors_enable", "primary")])
-            self.bot.send(uid, "Сервисы обязательной подписки\n\nЗадания обоих сервисов идут в одном списке.",
+            self.bot.send(uid, "Сервисы обязательной подписки\n\nКаждый сервис используется сразу после добавления ключа.",
                           [*rows, self.back()])
-        elif command == "sponsors_enable":
-            missing = [service for service in SERVICES if not self.bot.service_key(service)]
-            if missing:
-                rows = [item for service in missing for item in self.fields(f"key_{service}")]
-                self.bot.send(uid, "Добавь ключи сервисов, чтобы включить оба.",
-                              [*rows, [button("‹ К сервисам", "a:sponsors")]])
-                return
-            with self.store.transaction():
-                for service in SERVICES:
-                    self.store.configure(f"on_{service}", True)
-            self.bot.send(uid, "Оба сервиса включены в настройках. Они будут проверяться при входе по реферальной ссылке.",
-                          [[button("‹ К сервисам", "a:sponsors")]])
-        elif command == "svc" and arg in SERVICES:
-            enabled = cfg[f"on_{arg}"]
+        elif command in {"svc", "toggle"} and arg in SERVICES:
             description = SERVICES[arg]
-            toggle = "Выключить" if enabled else "Включить"
-            if arg == "tgrass":
-                if enabled:
-                    status = "Подключён" if self.bot.tgrass_active() else "Ожидает доступа. Повторная проверка автоматическая."
-                    description += f"\n\n{status}"
-                toggle = "Выключить автоподключение" if enabled else "Включить автоподключение"
+            if not self.bot.service_key(arg):
+                description += "\n\nДобавь API-ключ, чтобы использовать сервис."
+            elif arg == "tgrass" and not self.bot.tgrass_active():
+                description += "\n\nПроверка доступа выполняется автоматически."
             self.bot.send(uid, description, [
-                [button(toggle, f"a:toggle:{arg}", "primary")],
                 *self.fields(f"key_{arg}", f"limit_{arg}"),
                 [button("Проверить ответ сервиса", f"a:probe:{arg}")], self.back(),
             ])
-        elif command == "toggle" and arg in SERVICES:
-            if not cfg[f"on_{arg}"] and not self.bot.service_key(arg):
-                self.bot.send(uid, "Сначала добавь API-ключ.", self.fields(f"key_{arg}") + [self.back()])
-            else:
-                if not cfg[f"on_{arg}"] and arg != "tgrass":
-                    _, errors = self.bot.sponsors(user, [arg])
-                    if errors:
-                        self.bot.send(uid, "Сервис не удалось включить.\n" + "\n".join(errors),
-                                      [[button("К настройкам сервиса", f"a:svc:{arg}")], self.back()])
-                        return
-                self.store.configure(f"on_{arg}", not cfg[f"on_{arg}"])
-                message = "Сохранено."
-                if arg == "tgrass" and not cfg[f"on_{arg}"]:
-                    message = "Автоподключение включено. Пока Tgrass недоступен, бот повторяет проверку каждые 5 минут."
-                self.bot.send(uid, message, [[button("К сервису", f"a:svc:{arg}")], self.back()])
         elif command == "probe" and arg in SERVICES:
             links, errors = self.bot.sponsors(user, [arg])
             if errors:

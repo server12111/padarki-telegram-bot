@@ -17,7 +17,7 @@ from api import (
     reset_tgrass_offers, sponsor_action, sponsor_report, tgrass_accessible,
 )
 from broadcast import run_mailings
-from settings import BUTTONS, BUTTON_ICONS, GIFT_EMOJIS, ROOT, SERVICES, data_directory, load_env, valid_id
+from settings import BUTTONS, BUTTON_ICONS, GIFT_EMOJIS, ROOT, SERVICES, data_directory, load_env, sponsor_key, valid_id
 from rewards import MANUAL_HOLIDAY, SPECIAL, TIERS, gift_setting, target_for, target_parts, terms, title
 from storage import Store
 
@@ -227,13 +227,13 @@ class GiftBot:
         return {target: terms(self.cfg, target) for target in self.store.watched(owner)}
 
     def service_key(self, service):
-        return self.cfg[f"key_{service}"] or os.environ.get(f"{service.upper()}_KEY", "")
+        return sponsor_key(self.cfg, service)
 
     def tgrass_active(self):
-        return self.cfg["on_tgrass"] and self.tgrass_ready and self.tgrass_key == self.service_key("tgrass")
+        return bool(self.tgrass_ready and self.tgrass_key and self.tgrass_key == self.service_key("tgrass"))
 
     def check_tgrass_access(self, worker):
-        key = self.service_key("tgrass") if self.cfg["on_tgrass"] else ""
+        key = self.service_key("tgrass")
         if key != self.tgrass_key:
             self.tgrass_key = key
             self.tgrass_ready = None
@@ -261,8 +261,9 @@ class GiftBot:
         })
 
     def sponsor_services(self):
-        return {name: (self.service_key(name), self.cfg[f"limit_{name}"])
-                for name in SERVICES if self.cfg[f"on_{name}"]}
+        return {name: (key, self.cfg[f"limit_{name}"])
+                for name in SERVICES
+                if (key := self.service_key(name)) or self.cfg.get(f"on_{name}", False)}
 
     def live_sponsor_report(self, user, enabled, tracked=()):
         setup = {name: config for name, config in enabled.items()

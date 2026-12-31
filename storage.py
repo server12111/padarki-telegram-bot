@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from api import distinct_sponsor_count
 from rewards import target_for
-from settings import DEFAULTS, SERVICES, default_setting
+from settings import DEFAULTS, SERVICES
 
 
 class Store:
@@ -198,14 +198,13 @@ class Store:
             raise
 
     def settings(self):
-        service_defaults = {f"on_{name}": default_setting(f"on_{name}") for name in SERVICES}
-        return {**DEFAULTS, **service_defaults, **{
+        return {**DEFAULTS, **{
             row["key"]: json.loads(row["value"]) for row in self.db.execute("SELECT * FROM settings")
         }}
 
     def setting(self, key):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-        return json.loads(row["value"]) if row else default_setting(key)
+        return json.loads(row["value"]) if row else DEFAULTS[key]
 
     def configure(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(value)))

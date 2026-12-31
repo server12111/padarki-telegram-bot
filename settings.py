@@ -54,7 +54,6 @@ DEFAULTS = {
     **{f"min_{kind}": 1 for kind in ("general", "b", "ny", *PRICES)},
 }
 for service in SERVICES:
-    DEFAULTS[f"on_{service}"] = False
     DEFAULTS[f"key_{service}"] = ""
     DEFAULTS[f"limit_{service}"] = SPONSOR_LIMITS[service][0]
 for key, (label, color, icon, _) in BUTTONS.items():
@@ -107,10 +106,9 @@ def data_directory():
     return Path(os.getenv("DATA_DIR") or "/app/data").resolve()
 
 
-def default_setting(key):
-    if key.startswith("on_") and key[3:] in SERVICES:
-        return bool(os.getenv(f"{key[3:].upper()}_KEY", "").strip())
-    return DEFAULTS[key]
+def sponsor_key(config, service):
+    stored = (config.get(f"key_{service}") or "").strip()
+    return stored or os.getenv(f"{service.upper()}_KEY", "").strip()
 
 
 def valid_id(value):
