@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from settings import LOCAL_SPONSORS, SERVICES
+from settings import SERVICES
 
 
 class ApiError(Exception):
@@ -191,9 +191,7 @@ def offer(provider, url, *, key="", resource="", name="", needs_action=False, co
     identity = f"id:{resource}" if numeric else alias
     if not name and alias.startswith("tg:") and not alias.startswith("tg:+"):
         name = "@" + alias[3:]
-    label = str(name)[:34] or "Подписаться"
-    if provider != LOCAL_SPONSORS:
-        label = f"{SERVICES[provider]} · {label}"
+    label = f"{SERVICES[provider]} · {str(name)[:34] or 'Подписаться'}"
     return Offer(provider, str(key or url), identity if eligible else "", url, label,
                  bool(url and needs_action and eligible), confirmed and eligible,
                  excluded=needs_action and not eligible)
@@ -236,7 +234,7 @@ def tgrass_accessible(admin_id, key):
     try:
         return tgrass_response({"id": admin_id}, key, 1).get("status") in TGRASS_STATUSES
     except ApiError as error:
-        return None if error.code == 429 else False
+        return False if error.code in {401, 403} else None
     except TypeError:
         return False
 
@@ -256,6 +254,11 @@ def tgrass_tasks(user, key, limit):
         if not pending or any(not (item.needs_action or item.excluded) for item in pending):
             raise SponsorError("Tgrass")
     return offers
+
+
+def refresh_tgrass_tasks(user, key, limit):
+    post("https://tgrass.space/reset_offers", {"tg_user_id": user["id"]}, "Tgrass", {"Auth": key}, timeout=4)
+    return tgrass_tasks(user, key, limit)
 
 
 TASKS = {"botohub": botohub_tasks, "tgrass": tgrass_tasks}
@@ -315,7 +318,7 @@ def sponsor_report(user, enabled, tracked=(), *, optional=()):
                 if name not in optional:
                     report.restricted.append(SERVICES[name])
             except ApiError as error:
-                if error.uncertain or error.code in {401, 403}:
+                if error.code in {401, 403}:
                     report.unavailable.add(name)
                 key = enabled[name][0]
                 diagnostic = error.description.replace(key, "[скрыто]") if key else error.description

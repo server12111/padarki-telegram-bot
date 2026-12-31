@@ -288,7 +288,7 @@ class Store:
                 SELECT provider, resource, url FROM referral_offers WHERE guest=? AND confirmed=1
             """, (guest,))
             count = distinct_sponsor_count((row["resource"], row["url"]) for row in rows
-                                           if row["provider"] not in excluded_providers)
+                                           if row["provider"] in SERVICES and row["provider"] not in excluded_providers)
             self.db.execute("UPDATE referrals SET verified=? WHERE guest=? AND verified<>?", (count, guest, count))
             return count
 

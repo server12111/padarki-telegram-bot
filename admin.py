@@ -1,6 +1,4 @@
 import os
-import re
-from concurrent.futures import ThreadPoolExecutor
 
 from api import ApiError, inspect_sponsors
 from settings import BUTTONS, BUTTON_ICONS, FIELDS, HIDDEN_BUTTONS, SERVICES, parse_field, valid_id
@@ -56,8 +54,6 @@ class Admin:
             value = "задан" if self.bot.service_key(field[4:]) else "отсутствует"
         elif field.startswith("photo_"):
             value = "загружено" if value else "пусто"
-        elif field == "reserve_channels":
-            value = ", ".join(entry["name"] for entry in value) or "пусто"
         elif isinstance(value, list):
             value = " ".join(map(str, value)) or "пусто"
         elif not value and value != 0:
@@ -155,33 +151,6 @@ class Admin:
     def emoji_value(msg, text):
         return next((e["custom_emoji_id"] for e in msg.get("entities", []) if e["type"] == "custom_emoji"), text)
 
-    def reserve_channels(self, text):
-        if text == "-":
-            return []
-        handles = list(dict.fromkeys(part.casefold() for part in text.split()))
-        if not 1 <= len(handles) <= 10 or any(not re.fullmatch(r"@[a-z0-9_]{4,32}", handle) for handle in handles):
-            raise ValueError("Пришли от одного до десяти публичных @username или «-».")
-        try:
-            bot_id = self.bot.tg.call("getMe")["id"]
-        except ApiError:
-            raise ValueError("Telegram не ответил. Попробуй сохранить список позже.") from None
-
-        def resolve(handle):
-            try:
-                chat = self.bot.tg.call("getChat", chat_id=handle)
-                member = self.bot.tg.call("getChatMember", chat_id=chat["id"], user_id=bot_id)
-            except ApiError:
-                raise ValueError(f"Добавь бота в администраторы {handle} и проверь юзернейм.") from None
-            if chat["id"] == self.bot.cfg["admin_channel_id"]:
-                raise ValueError("Канал для админов нельзя показывать пользователям.")
-            if (chat.get("type") not in {"channel", "supergroup"} or not chat.get("username")
-                    or member.get("status") not in {"administrator", "creator"}):
-                raise ValueError(f"{handle} должен быть публичным каналом или группой, где бот администратор.")
-            return {"id": chat["id"], "name": f"@{chat['username']}", "url": f"https://t.me/{chat['username']}"}
-
-        with ThreadPoolExecutor(max_workers=min(5, len(handles))) as pool:
-            return list({entry["id"]: entry for entry in pool.map(resolve, handles)}.values())
-
     def receive(self, msg, state):
         field = state["field"]
         uid = msg["from"]["id"]
@@ -191,10 +160,7 @@ class Admin:
         if field.startswith("emoji_"):
             text = self.emoji_value(msg, text)
         try:
-            if field == "reserve_channels":
-                value = self.reserve_channels(text)
-            else:
-                value = self.photo(msg) if field.startswith("photo_") and text != "-" else parse_field(field, text)
+            value = self.photo(msg) if field.startswith("photo_") and text != "-" else parse_field(field, text)
             if field in {names[0] for names in SPECIAL.values()} and value:
                 if any(config_key != field and self.bot.cfg[config_key] == value for config_key, _, _ in SPECIAL.values()):
                     raise ValueError("Этот подарок уже назначен второй кнопке мишки.")
@@ -232,8 +198,6 @@ class Admin:
             prefix in {"label", "text", "photo", "emoji", "color"} and design in BUTTONS) else [self.back()]
         if field in {"admin_channel_id", "payments_channel_id", "payments_channel_link"}:
             rows = [[button("‹ К каналам", "a:channels")]]
-        elif field == "reserve_channels":
-            rows = [[button("‹ К спонсорам", "a:sponsors")]]
         self.bot.send(uid, "Сохранено.", rows)
 
     def mailing_input(self, msg):
@@ -425,16 +389,7 @@ class Admin:
         elif command == "sponsors":
             rows = [[button(f"{name} · {'вкл' if cfg['on_' + service] else 'выкл'}", f"a:svc:{service}")]
                     for service, name in SERVICES.items()]
-            reserve = "вкл" if cfg["reserve_payments"] else "выкл"
-            rows.extend(self.fields("reserve_channels"))
-            rows.append([button(f"Канал выдач как резерв · {reserve}", "a:reserve_payments")])
-            self.bot.send(uid, "Спонсоры\n\nРезервные каналы помогают, когда сервисы выдали мало заданий.", [
-                *rows, self.back(),
-            ])
-        elif command == "reserve_payments":
-            self.store.configure("reserve_payments", not cfg["reserve_payments"])
-            self.bot.cfg = self.store.settings()
-            self.callback(user, "sponsors")
+            self.bot.send(uid, "Сервисы обязательной подписки", [*rows, self.back()])
         elif command == "svc" and arg in SERVICES:
             enabled = cfg[f"on_{arg}"]
             description = SERVICES[arg]

@@ -12,11 +12,11 @@ from urllib.parse import urlencode
 
 from admin import Admin, STATUS, button
 from api import (
-    ApiError, Telegram, confirm_telegram_memberships, distinct_sponsor_count, inspect_sponsors, offer,
-    sponsor_alias, sponsor_report, tgrass_accessible,
+    ApiError, SponsorError, Telegram, confirm_telegram_memberships, inspect_sponsors,
+    refresh_tgrass_tasks, sponsor_report, tgrass_accessible,
 )
 from broadcast import run_mailings
-from settings import BUTTONS, BUTTON_ICONS, GIFT_EMOJIS, LOCAL_SPONSORS, ROOT, SERVICES, data_directory, load_env, valid_id
+from settings import BUTTONS, BUTTON_ICONS, GIFT_EMOJIS, ROOT, SERVICES, data_directory, load_env, valid_id
 from rewards import MANUAL_HOLIDAY, SPECIAL, TIERS, gift_setting, target_for, target_parts, terms, title
 from storage import Store
 
@@ -154,8 +154,8 @@ class GiftBot:
             self.quiet("editMessageReplyMarkup", chat_id=uid, message_id=message_id,
                        reply_markup={"inline_keyboard": []})
 
-    def show_sponsor_screen(self, uid, text, rows, legacy_message_id=None, *, screen="check"):
-        header, photo = self.cfg[f"text_{screen}"], self.cfg[f"photo_{screen}"]
+    def show_sponsor_screen(self, uid, text, rows, legacy_message_id=None):
+        header, photo = self.cfg["text_check"], self.cfg["photo_check"]
         if header:
             text = f"{header}\n\n{text}"
         current = self.store.sponsor_screen(uid)
@@ -197,10 +197,9 @@ class GiftBot:
         self.store.set_state(uid)
         self.store.cancel(uid)
         rows = [[self.nav("ny", "ny")],
-                [self.nav("gifts", "gifts"), self.nav("refs", "refs")],
-                [self.nav("sponsors", "sponsors")]]
+                [self.nav("gifts", "gifts"), self.nav("refs", "refs")]]
         if uid in self.admins:
-            rows[-1].append(button("Админка", "a:home"))
+            rows.append([button("Админка", "a:home")])
         self.screen(uid, "menu", self.cfg["welcome"], rows)
 
     def link(self, uid, target="general"):
@@ -265,20 +264,14 @@ class GiftBot:
                 for name in SERVICES if self.cfg[f"on_{name}"]}
 
     def live_sponsor_report(self, user, enabled, tracked=()):
-        setup = {name: config for name, config in enabled.items() if name != "tgrass" or self.tgrass_active()}
+        setup = {name: config for name, config in enabled.items()
+                 if name != "tgrass" or self.tgrass_ready is not False or self.tgrass_key != config[0]}
         report = sponsor_report(user, setup, tracked, optional={"tgrass"})
-        if "tgrass" in report.unavailable and self.tgrass_ready:
+        if "tgrass" in report.unavailable:
             LOG.info("Tgrass временно недоступен")
+            self.tgrass_key = setup["tgrass"][0]
             self.tgrass_ready = False
         return report
-
-    def reserve_sponsor_offers(self):
-        channels = {entry["id"]: (entry["url"], entry["name"]) for entry in self.cfg["reserve_channels"]}
-        payments_id, payments_link = self.cfg["payments_channel_id"], self.cfg["payments_channel_link"]
-        if self.cfg["reserve_payments"] and payments_id and sponsor_alias(payments_link).startswith("tg:"):
-            channels.setdefault(payments_id, (payments_link, "Канал выдач"))
-        return [offer(LOCAL_SPONSORS, url, key=str(chat_id), resource=chat_id, name=name, needs_action=True)
-                for chat_id, (url, name) in channels.items() if chat_id != self.cfg["admin_channel_id"]]
 
     @staticmethod
     def sponsor_rows(offers):
@@ -286,25 +279,6 @@ class GiftBot:
         buttons = [{"text": item.label, "url": item.url, "icon_custom_emoji_id": icon, "_fallback": fallback}
                    for item in offers]
         return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-
-    def show_sponsors(self, user, *, checked=False, edit_message_id=None):
-        uid = user["id"]
-        if self.store.pending_referral(uid):
-            self.check_referral(user, checked=checked, edit_message_id=edit_message_id)
-            return
-        report = self.live_sponsor_report(user, self.sponsor_services())
-        pending = report.pending_offers(additional=self.reserve_sponsor_offers())
-        if pending:
-            description = "Выбери канал для подписки или задание спонсора."
-        elif report.errors:
-            description = "Список спонсоров временно недоступен. Попробуй обновить его позже."
-        else:
-            description = "Для твоего аккаунта сейчас нет доступных спонсоров."
-        rows = self.sponsor_rows(pending)
-        refresh = self.nav("check", "go:sponsors")
-        refresh["text"] = "Обновить задания"
-        rows.extend([[refresh], self.back()])
-        self.show_sponsor_screen(uid, f"Спонсоры\n\n{description}", rows, edit_message_id, screen="sponsors")
 
     @staticmethod
     def user_label(user):
@@ -318,21 +292,19 @@ class GiftBot:
             self.menu(uid)
             return
         enabled = self.sponsor_services()
-        reserve = self.reserve_sponsor_offers()
-        reserve_keys = {item.key for item in reserve}
-        tracked = [row for row in self.store.referral_offers(uid) if row["provider"] in enabled
-                   or (row["provider"] == LOCAL_SPONSORS and row["offer"] in reserve_keys)]
+        tracked = [row for row in self.store.referral_offers(uid) if row["provider"] in enabled]
         report = self.live_sponsor_report(user, enabled, tracked if checked else ())
         blocked = {name for name, label in SERVICES.items() if label in report.restricted}
         tracked = [row for row in tracked if row["provider"] not in blocked]
         tracked_keys = {(row["provider"], row["offer"]) for row in tracked}
         confirmed = tracked_keys.intersection(report.confirmed)
+        tgrass_progress = any(provider == "tgrass" for provider, _ in confirmed)
         if checked:
             missing = [row for row in tracked if (row["provider"], row["offer"]) not in confirmed]
-            missing.sort(key=lambda row: row["provider"] != LOCAL_SPONSORS)
             confirmed.update(confirm_telegram_memberships(self.tg, uid, missing))
         verified = self.store.record_referral_offers(uid, (), confirmed, excluded_providers=blocked)
-        verified_rows = [row for row in self.store.referral_offers(uid, confirmed=True) if row["provider"] not in blocked]
+        verified_rows = [row for row in self.store.referral_offers(uid, confirmed=True)
+                         if row["provider"] in SERVICES and row["provider"] not in blocked]
         pending = report.pending_offers(verified=verified_rows)
         errors = report.errors
         restricted = report.restricted
@@ -349,16 +321,20 @@ class GiftBot:
             self.menu(uid)
             return
         additional = ()
-        if verified + distinct_sponsor_count((item.resource, item.url) for item in pending) < minimum:
-            additional = reserve
-            pending = report.pending_offers(verified=verified_rows, additional=additional)
+        if checked and tgrass_progress and "tgrass" in enabled and not any(item.provider == "tgrass" for item in pending):
+            try:
+                additional = refresh_tgrass_tasks(user, *enabled["tgrass"])
+            except (ApiError, SponsorError, AttributeError, KeyError, TypeError, ValueError) as error:
+                LOG.info("Не удалось обновить задания Tgrass (%s)", type(error).__name__)
+            else:
+                pending = report.pending_offers(verified=verified_rows, additional=additional)
         progress = f"\n\nДля зачёта приглашения подтверждено подписок: {verified}/{minimum}."
         if minimum > verified and checked and not deferred:
             self.store.queue_ref_event(
                 uid, f"short:{verified}:{minimum}", referral["owner"],
                 f"Реферал {name} пока не засчитан. Подтверждено подписок: {verified}/{minimum}.", target,
             )
-        if restricted and not pending and not errors:
+        if restricted and not pending and not errors and "tgrass" not in enabled:
             names = ", ".join(restricted)
             self.show_sponsor_screen(uid, f"{names} не выдал задания для этого аккаунта. "
                                      "Приглашение пока не засчитано." + progress,
@@ -825,7 +801,7 @@ class GiftBot:
                 action = "ny"
             message_id = (callback.get("message") or {}).get("message_id") if redo else None
             if action == "sponsors":
-                self.show_sponsors(user, checked=redo, edit_message_id=message_id)
+                self.menu(uid)
                 return
             if action == "ref_entry" or (redo and self.store.pending_referral(uid)):
                 self.check_referral(user, checked=True, edit_message_id=message_id)
