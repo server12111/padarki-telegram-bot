@@ -210,7 +210,9 @@ def tgrass_response(user, key, limit):
 def tgrass_accessible(admin_id, key):
     try:
         return tgrass_response({"id": admin_id}, key, 1).get("status") in TGRASS_STATUSES
-    except (ApiError, TypeError):
+    except ApiError as error:
+        return None if error.code == 429 else False
+    except TypeError:
         return False
 
 
@@ -288,7 +290,7 @@ def sponsor_report(user, enabled, tracked=(), *, optional=()):
                 if name not in optional:
                     report.restricted.append(SERVICES[name])
             except ApiError as error:
-                if error.uncertain or error.code in {401, 403, 429}:
+                if error.uncertain or error.code in {401, 403}:
                     report.unavailable.add(name)
                 key = enabled[name][0]
                 diagnostic = error.description.replace(key, "[скрыто]") if key else error.description

@@ -287,7 +287,7 @@ class Store:
             for row in self.db.execute("""
                 SELECT resource, url FROM referral_offers WHERE guest=? AND confirmed=1
             """, (guest,)):
-                aliases = {row["resource"], sponsor_alias(row["url"])} - {""}
+                aliases = {row["resource"], sponsor_alias(row["url"]), row["url"]} - {""}
                 overlap = [group for group in groups if group & aliases]
                 groups = [group for group in groups if group not in overlap]
                 groups.append(aliases.union(*overlap))
@@ -336,7 +336,10 @@ class Store:
                         (int(not retry), int(time.time()) + 60 if retry else 0, guest, event))
 
     def watch(self, uid, kind):
-        self.db.execute("INSERT OR IGNORE INTO watches (owner, kind) VALUES (?, ?)", (uid, kind))
+        self.db.execute("""
+            INSERT INTO watches (owner, kind) VALUES (?, ?)
+            ON CONFLICT (owner, kind) DO UPDATE SET status=0, next_try=0 WHERE watches.status=2
+        """, (uid, kind))
 
     def notices(self, limit=10):
         return self.db.execute("""
@@ -477,6 +480,12 @@ class Store:
             WHERE order_id=? AND audience=?
         """, (message_id, int(bool(retry_after)), int(time.time()) + retry_after if retry_after else 0,
               order_id, audience))
+
+    def forget_channel_message(self, order_id, audience):
+        self.db.execute("""
+            UPDATE order_channel_posts SET message_id=NULL, next_try=0
+            WHERE order_id=? AND audience=?
+        """, (order_id, audience))
 
     def order_notices(self):
         return self.db.execute("""

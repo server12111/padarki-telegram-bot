@@ -241,9 +241,9 @@ class GiftBot:
             self.tgrass_probe = None
             if checked_key == key:
                 ready = future.result()
-                if ready != self.tgrass_ready:
+                if ready is not None and ready != self.tgrass_ready:
                     LOG.info("Tgrass %s", "подключён" if ready else "временно недоступен")
-                self.tgrass_ready = ready
+                    self.tgrass_ready = ready
         now = time.monotonic()
         if key and self.admins and now >= self.tgrass_probe_after:
             self.tgrass_probe = (key, worker.submit(tgrass_accessible, min(self.admins), key))
@@ -321,8 +321,9 @@ class GiftBot:
         rows.append(self.back())
         shown = self.show_sponsor_screen(uid, message + progress, rows, legacy_message_id=edit_message_id)
         if shown:
-            offered = [(item.provider, item.key, item.resource, item.url) for item in pending
-                       if item.key and item.resource]
+            shown_links = {item.url for item in pending}
+            offered = [(item.provider, item.key, item.resource, item.url) for item in report.offers
+                       if item.needs_action and item.url in shown_links and item.key and item.resource]
             if offered:
                 self.store.record_referral_offers(uid, offered, ())
 
@@ -531,7 +532,8 @@ class GiftBot:
         recipient_name = self.store.user_label(uid) if recipient == uid else label[:80]
         order = self.store.draft(uid, recipient, recipient_name, kind, gift_id, gift["star_count"], cost, minimum, heading)
         screen = "claim_ny" if kind == "ny" else "self" if uid == recipient else "friend"
-        public_note = "\nВ канале выдач будут видны ник и Telegram ID получателя." if self.cfg["payments_channel_id"] else ""
+        public_note = ("\nВ канале выдач будут видны ник и Telegram ID получателя." if self.cfg["payments_channel_id"]
+                       else "\nЕсли подключён канал выдач, там будут видны ник и Telegram ID получателя.")
         self.screen(uid, screen, f"{self.gift_icon(gift)} {heading}\nПолучатель: {label[:80]}\n"
                   f"Приглашений для заявки: {cost}.\n\nПодарок выдаст администратор вручную.{public_note}", [
                       [self.nav("confirm", f"send:{order}")],
@@ -601,6 +603,9 @@ class GiftBot:
             try:
                 sent = self.send(chat_id, text, rows, edit_message_id=post["message_id"])
             except ApiError as error:
+                if post["message_id"] and error.code == 400 and "message to edit not found" in error.description.casefold():
+                    self.store.forget_channel_message(oid, audience)
+                    continue
                 delay = 0
                 if error.code == 429:
                     delay = error.retry_after or 30
