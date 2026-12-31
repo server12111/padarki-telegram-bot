@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parent
 PRICES = (15, 25, 50, 100)
 SERVICES = {"botohub": "BotoHub", "tgrass": "Tgrass"}
 SPONSOR_LIMITS = {"botohub": (30, 50), "tgrass": (10, 10)}
+LOCAL_SPONSORS = "telegram"
 COLORS = {"default", "primary", "success", "danger"}
 GIFT_EMOJIS = {
     "🚀": "5283080528818360566", "💝": "5283228279988309088",
@@ -29,6 +30,7 @@ BUTTONS = {
     "ny": ("Новогодний мишка", "danger", GIFT_EMOJIS["🧸"], "🧸"),
     "gifts": ("Подарки", "primary", "5199749070830197566", "🎁"),
     "refs": ("Приглашения", "default", "5372926953978341366", "👥"),
+    "sponsors": ("Спонсоры", "primary", BUTTON_ICONS["link"][0], "🔗"),
     "share": ("Поделиться ссылкой", "primary", "5375129357373165375", "🔗"),
     "check": ("Проверить подписку", "success", "5427009714745517609", "✅"),
     "self": ("Себе", "success", "5373012449597335010", "👤"),
@@ -51,6 +53,7 @@ DEFAULTS = {
     "sponsor_text": "Выполни задания спонсоров и нажми «Проверить подписку».",
     "gift_note": "", "excluded_gifts": [],
     "admin_channel_id": None, "payments_channel_id": None, "payments_channel_link": "",
+    "reserve_channels": [], "reserve_payments": True,
     **{f"min_{kind}": 1 for kind in ("general", "b", "ny", *PRICES)},
 }
 for service in SERVICES:
@@ -75,6 +78,11 @@ FIELDS = {
     "admin_channel_id": ("Канал для админов", "Введи ID канала или @username. «-» отключает канал."),
     "payments_channel_id": ("Канал для пользователей", "Введи ID канала или @username. «-» отключает канал."),
     "payments_channel_link": ("Ссылка на канал для пользователей", "Введи ссылку https://t.me/… или «-»."),
+    "reserve_channels": (
+        "Резервные спонсоры",
+        "Пришли до десяти публичных каналов или групп по одному @username на строке. "
+        "Бот должен быть администратором в каждом. «-» очистит список.",
+    ),
 }
 for kind, label in {"general": "общей ссылки", "b": "нового мишки", "ny": "новогоднего мишки",
                     **{str(n): f"подарков за {n} ⭐" for n in PRICES}}.items():
@@ -105,6 +113,12 @@ def load_env(file):
 
 def data_directory():
     return Path(os.getenv("DATA_DIR") or "/app/data").resolve()
+
+
+def default_setting(key):
+    if key.startswith("on_") and key[3:] in SERVICES:
+        return bool(os.getenv(f"{key[3:].upper()}_KEY", "").strip())
+    return DEFAULTS[key]
 
 
 def valid_id(value):

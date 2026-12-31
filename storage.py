@@ -4,9 +4,9 @@ import time
 from contextlib import contextmanager
 from uuid import uuid4
 
-from api import sponsor_alias
+from api import distinct_sponsor_count
 from rewards import target_for
-from settings import DEFAULTS
+from settings import DEFAULTS, SERVICES, default_setting
 
 
 class Store:
@@ -194,13 +194,14 @@ class Store:
             raise
 
     def settings(self):
-        return {**DEFAULTS, **{
+        service_defaults = {f"on_{name}": default_setting(f"on_{name}") for name in SERVICES}
+        return {**DEFAULTS, **service_defaults, **{
             row["key"]: json.loads(row["value"]) for row in self.db.execute("SELECT * FROM settings")
         }}
 
     def setting(self, key):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-        return json.loads(row["value"]) if row else DEFAULTS[key]
+        return json.loads(row["value"]) if row else default_setting(key)
 
     def configure(self, key, value):
         self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(value)))
@@ -267,12 +268,12 @@ class Store:
     def referral(self, guest):
         return self.db.execute("SELECT * FROM referrals WHERE guest=?", (guest,)).fetchone()
 
-    def referral_offers(self, guest):
+    def referral_offers(self, guest, *, confirmed=False):
         return self.db.execute("""
-            SELECT * FROM referral_offers WHERE guest=? AND confirmed=0 ORDER BY rowid DESC LIMIT 90
-        """, (guest,)).fetchall()
+            SELECT * FROM referral_offers WHERE guest=? AND confirmed=? ORDER BY rowid DESC LIMIT 90
+        """, (guest, int(confirmed))).fetchall()
 
-    def record_referral_offers(self, guest, offered, confirmed):
+    def record_referral_offers(self, guest, offered, confirmed, *, excluded_providers=()):
         with self.transaction():
             for provider, offer in confirmed:
                 self.db.execute("""
@@ -283,15 +284,11 @@ class Store:
                     INSERT OR IGNORE INTO referral_offers (guest, provider, offer, resource, url)
                     VALUES (?, ?, ?, ?, ?)
                 """, (guest, provider, offer, resource, url))
-            groups = []
-            for row in self.db.execute("""
-                SELECT resource, url FROM referral_offers WHERE guest=? AND confirmed=1
-            """, (guest,)):
-                aliases = {row["resource"], sponsor_alias(row["url"]), row["url"]} - {""}
-                overlap = [group for group in groups if group & aliases]
-                groups = [group for group in groups if group not in overlap]
-                groups.append(aliases.union(*overlap))
-            count = len(groups)
+            rows = self.db.execute("""
+                SELECT provider, resource, url FROM referral_offers WHERE guest=? AND confirmed=1
+            """, (guest,))
+            count = distinct_sponsor_count((row["resource"], row["url"]) for row in rows
+                                           if row["provider"] not in excluded_providers)
             self.db.execute("UPDATE referrals SET verified=? WHERE guest=? AND verified<>?", (count, guest, count))
             return count
 

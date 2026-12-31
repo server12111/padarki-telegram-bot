@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from settings import SERVICES
+from settings import LOCAL_SPONSORS, SERVICES
 
 
 class ApiError(Exception):
@@ -111,6 +111,8 @@ def sponsor_alias(url):
         return ""
     if parsed.hostname in {"telegram.me", "t.me", "www.t.me", "www.telegram.me"}:
         address = parsed.path.strip("/")
+        if address.startswith("addlist/"):
+            return "folder:" + address.split("/", 1)[1]
         if address.startswith("joinchat/"):
             address = "+" + address.split("/", 1)[1]
         if address and not address.startswith("+"):
@@ -118,12 +120,28 @@ def sponsor_alias(url):
         return f"tg:{address}" if address else ""
     if parsed.scheme == "tg":
         query = parse_qs(parsed.query)
+        if parsed.netloc == "addlist" and query.get("slug"):
+            return f"folder:{query['slug'][0]}"
         if query.get("domain"):
             return f"tg:{query['domain'][0].casefold()}"
         if query.get("invite"):
             return f"tg:+{query['invite'][0]}"
         return ""
     return ""
+
+
+def sponsor_identities(resource, url):
+    return {resource, sponsor_alias(url), url} - {""}
+
+
+def distinct_sponsor_count(resources):
+    groups = []
+    for resource, url in resources:
+        aliases = sponsor_identities(resource, url)
+        overlap = [group for group in groups if group & aliases]
+        groups = [group for group in groups if group not in overlap]
+        groups.append(aliases.union(*overlap))
+    return len(groups)
 
 
 @dataclass(frozen=True)
@@ -146,11 +164,16 @@ class SponsorReport:
     restricted: list = field(default_factory=list)
     unavailable: set = field(default_factory=set)
 
-    def pending_offers(self):
+    def pending_offers(self, *, verified=(), additional=()):
         unique = {}
-        for offer in self.offers:
-            if offer.needs_action:
-                unique.setdefault(sponsor_alias(offer.url) or offer.url, offer)
+        seen = set().union(*(sponsor_identities(row["resource"], row["url"]) for row in verified))
+        for offer in (*self.offers, *additional):
+            if not offer.needs_action or seen & sponsor_identities(offer.resource, offer.url):
+                continue
+            query = parse_qs(urlsplit(offer.url).query)
+            deep_link = any(key in query for key in ("start", "startapp", "startgroup"))
+            identity = offer.url if deep_link else sponsor_alias(offer.url) or offer.url
+            unique.setdefault(identity, offer)
         return list(unique.values())
 
     def links(self):
@@ -168,8 +191,10 @@ def offer(provider, url, *, key="", resource="", name="", needs_action=False, co
     identity = f"id:{resource}" if numeric else alias
     if not name and alias.startswith("tg:") and not alias.startswith("tg:+"):
         name = "@" + alias[3:]
-    return Offer(provider, str(key or url), identity if eligible else "", url,
-                 f"{SERVICES[provider]} · {str(name)[:34] or 'Подписаться'}",
+    label = str(name)[:34] or "Подписаться"
+    if provider != LOCAL_SPONSORS:
+        label = f"{SERVICES[provider]} · {label}"
+    return Offer(provider, str(key or url), identity if eligible else "", url, label,
                  bool(url and needs_action and eligible), confirmed and eligible,
                  excluded=needs_action and not eligible)
 
@@ -224,7 +249,7 @@ def tgrass_tasks(user, key, limit):
     offers = [offer("tgrass", item.get("link"), key=item.get("offer_id"), resource=item.get("channel_id"),
                   name=item.get("name") or "", needs_action=item.get("subscribed") is False,
                   confirmed=item.get("subscribed") is True,
-                  eligible=item.get("type", "channel") in {"channel", "chat", "bot"})
+                  eligible=item.get("type", "channel") in {"channel", "chat", "bot", "folder"})
             for item in items]
     if data["status"] == "not_ok":
         pending = [offer for item, offer in zip(items, offers) if item.get("subscribed") is False]
@@ -314,11 +339,12 @@ def confirm_telegram_memberships(telegram, uid, tracked):
     for row in tracked:
         resource = row["resource"]
         alias = sponsor_alias(row["url"])
+        query = parse_qs(urlsplit(row["url"]).query)
+        if alias.startswith("folder:") or any(key in query for key in ("start", "startapp", "startgroup")):
+            continue
         if re.fullmatch(r"id:-[1-9][0-9]{1,15}", resource):
             chat_id = int(resource[3:])
         elif re.fullmatch(r"tg:[a-z0-9_]{4,32}", alias):
-            if parse_qs(urlsplit(row["url"]).query).get("start"):
-                continue
             chat_id = f"@{alias[3:]}"
         else:
             continue
