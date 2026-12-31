@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 from admin import Admin, STATUS, button
 from api import ApiError, Telegram, confirm_telegram_memberships, inspect_sponsors, sponsor_report, tgrass_accessible
 from broadcast import run_mailings
-from settings import BUTTONS, BUTTON_ICONS, GIFT_EMOJIS, ROOT, SERVICES, load_env, valid_id
+from settings import BUTTONS, BUTTON_ICONS, GIFT_EMOJIS, ROOT, SERVICES, data_directory, load_env, valid_id
 from rewards import MANUAL_HOLIDAY, SPECIAL, TIERS, gift_setting, target_for, target_parts, terms, title
 from storage import Store
 
@@ -833,7 +833,7 @@ def instance_lock(file):
         yield
 
 
-def run(tg, store, admins):
+def run(tg, store, admins, database):
     profile = tg.call("getMe")
     hook = tg.call("getWebhookInfo")
     if hook.get("url"):
@@ -847,7 +847,7 @@ def run(tg, store, admins):
     ])
     LOG.info("Бот @%s запущен", profile["username"])
     stop = Event()
-    worker = Thread(target=run_mailings, args=(ROOT / "bot.sqlite3", tg, stop), name="broadcast", daemon=True)
+    worker = Thread(target=run_mailings, args=(database, tg, stop), name="broadcast", daemon=True)
     worker.start()
     try:
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tgrass") as sponsor_worker:
@@ -931,14 +931,17 @@ def main():
         LOG.error("Укажи числовой Telegram ID в ADMIN_IDS в файле .env.")
         return 1
     admins = {int(part) for part in re.findall(r"[0-9]+", admin_text)}
+    directory = data_directory()
+    database = directory / "bot.sqlite3"
     try:
-        with instance_lock(ROOT / "bot.lock"):
-            store = Store(ROOT / "bot.sqlite3")
+        directory.mkdir(parents=True, exist_ok=True)
+        with instance_lock(directory / "bot.lock"):
+            store = Store(database)
             with closing(store.db):
-                run(Telegram(token), store, admins)
+                run(Telegram(token), store, admins, database)
     except KeyboardInterrupt:
         LOG.info("Бот остановлен.")
-    except (ApiError, RuntimeError) as error:
+    except (ApiError, RuntimeError, OSError) as error:
         LOG.error("%s", error)
         return 1
     return 0

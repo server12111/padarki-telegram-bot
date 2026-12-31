@@ -103,6 +103,10 @@ def load_env(file):
                 os.environ.setdefault(key, value.strip().strip('"').strip("'"))
 
 
+def data_directory():
+    return Path(os.getenv("DATA_DIR") or "/app/data").resolve()
+
+
 def valid_id(value):
     return bool(re.fullmatch(r"[0-9]{1,24}", value))
 

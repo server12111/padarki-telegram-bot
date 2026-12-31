@@ -2,6 +2,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+/data/
 *.sqlite3
 *.sqlite3-*
 bot.lock
