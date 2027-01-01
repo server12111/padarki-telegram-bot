@@ -932,9 +932,7 @@ class GiftBot:
         target = (invited[2] or "general") if invited else "general"
         if target == "b":
             target = "ny"
-        _, minimum = terms(self.cfg, target)
-        arrival = (f"{self.user_label(user)} перешёл по ссылке. "
-                   f"Ему нужно подписаться на спонсоров: {minimum}.\n{title(self.cfg, target)}") if invited else ""
+        arrival = f"{self.user_label(user)} перешёл по ссылке.\n{title(self.cfg, target)}" if invited else ""
         self.store.register(user, inviter, target, arrival)
         state = self.store.state(uid)
         if command in {"/mailoff", "/mailon"}:
