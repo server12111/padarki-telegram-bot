@@ -295,7 +295,7 @@ class GiftBot:
     def refresh_tgrass_sponsors(self, user, configuration, report, verified_rows):
         if "tgrass" not in report.responded:
             return None
-        if report.pending_offers(verified=verified_rows, provider="tgrass"):
+        if any(item.provider == "tgrass" for item in report.pending_offers(verified=verified_rows)):
             return None
         uid = user["id"]
         if not self.store.claim_tgrass_refresh(uid, TGRASS_REFRESH_INTERVAL):

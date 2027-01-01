@@ -48,7 +48,7 @@ DEFAULTS = {
     "cost_50": 5, "cost_100": 10, "live": False,
     "daily_cap": 0, "premium": True, "enabled_prices": list(PRICES),
     "welcome": "Выбери подарок и приглашай друзей по своей ссылке.",
-    "sponsor_text": "Выполни задания спонсоров и нажми «Проверить подписку».",
+    "sponsor_text": "Для зачёта приглашения выполни задания из списка ниже и нажми «Проверить подписку».",
     "gift_note": "", "excluded_gifts": [],
     "admin_channel_id": None, "payments_channel_id": None, "payments_channel_link": "",
     **{f"min_{kind}": 1 for kind in ("general", "b", "ny", *PRICES)},

@@ -151,14 +151,22 @@ def sponsor_action(url):
     return url if sponsor_start_link(url) else sponsor_alias(url) or url
 
 
-def distinct_sponsor_count(resources):
+def group_sponsors(entries):
     groups = []
-    for resource, url in resources:
-        aliases = sponsor_identities(resource, url)
-        overlap = [group for group in groups if group & aliases]
-        groups = [group for group in groups if group not in overlap]
-        groups.append(aliases.union(*overlap))
-    return len(groups)
+    for identities, entry in entries:
+        matching = [i for i, (known, _) in enumerate(groups) if known & identities]
+        if not matching:
+            groups.append((identities, entry))
+            continue
+        first = matching[0]
+        groups[first] = (identities.union(*(groups[i][0] for i in matching)), groups[first][1])
+        for i in reversed(matching[1:]):
+            del groups[i]
+    return groups
+
+
+def distinct_sponsor_count(resources):
+    return len(group_sponsors((sponsor_identities(resource, url), None) for resource, url in resources))
 
 
 @dataclass(frozen=True)
@@ -184,7 +192,7 @@ class SponsorReport:
     discarded: list = field(default_factory=list)
 
     def pending_offers(self, *, verified=(), additional=(), provider=None):
-        unique = {}
+        pending = []
         seen = set().union(*(sponsor_identities(row["resource"], row["url"]) for row in verified))
         verified_actions = {(row["provider"], row["offer"]) for row in verified}
         verified_links = {row["url"] for row in verified}
@@ -197,10 +205,13 @@ class SponsorReport:
             if deep_link:
                 if (offer.provider, offer.key) in verified_actions or offer.url in verified_links:
                     continue
-            elif seen & sponsor_identities(offer.resource, offer.url):
-                continue
-            unique.setdefault(sponsor_action(offer.url), offer)
-        return list(unique.values())
+                identities = {offer.url}
+            else:
+                identities = sponsor_identities(offer.resource, offer.url)
+                if seen & identities:
+                    continue
+            pending.append((identities, offer))
+        return [offer for _, offer in group_sponsors(pending)]
 
     def links(self):
         return [(offer.label, offer.url) for offer in self.pending_offers()]
