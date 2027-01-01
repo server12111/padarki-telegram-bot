@@ -195,6 +195,7 @@ class GiftBot:
 
     def menu(self, uid, note=""):
         self.close_sponsor_screen(uid)
+        self.close_friend_input(uid)
         self.store.activate(uid)
         self.store.set_state(uid)
         self.store.cancel(uid)
@@ -332,7 +333,8 @@ class GiftBot:
         enabled = self.sponsor_services()
         tracked = [row for row in self.store.referral_offers(uid) if row["provider"] in enabled]
         previously_verified = self.store.referral_offers(uid, confirmed=True)
-        report = self.live_sponsor_report(user, enabled, tracked if checked else (), verified_rows=previously_verified)
+        to_check = tracked if checked else [row for row in tracked if row["provider"] == "piarflow"]
+        report = self.live_sponsor_report(user, enabled, to_check, verified_rows=previously_verified)
         blocked = {name for name, label in SERVICES.items() if label in report.restricted}
         tracked = [row for row in tracked if row["provider"] not in blocked]
         tracked_keys = {(row["provider"], row["offer"]) for row in tracked}
@@ -354,7 +356,7 @@ class GiftBot:
         target = referral["target"]
         cost, minimum = terms(self.cfg, target)
         name = self.user_label(user)
-        if verified >= minimum and (checked or not pending and not deferred):
+        if verified >= minimum:
             self.store.credit_referral(uid, name, title(self.cfg, target), cost, minimum,
                                        self.watch_rules(referral["owner"]))
             self.close_sponsor_screen(uid, edit_message_id)
@@ -617,6 +619,13 @@ class GiftBot:
                       "request_id": request_id, "user_is_bot": False, "max_quantity": 1,
                       "request_name": True, "request_username": True,
                   })]], users_keyboard=True)
+
+    def close_friend_input(self, uid):
+        if self.store.state(uid, include_expired=True).get("type") != "friend":
+            return
+        self.store.set_state(uid)
+        self.quiet("sendMessage", chat_id=uid, text="Выбор получателя закрыт.",
+                   reply_markup={"remove_keyboard": True})
 
     def friend_input(self, msg, state):
         uid = msg["from"]["id"]
@@ -900,8 +909,10 @@ class GiftBot:
                 return
             if action.startswith("a:"):
                 if uid in self.admins:
+                    self.close_friend_input(uid)
                     self.admin.callback(user, action[2:])
                 return
+            self.close_friend_input(uid)
             redo = action.startswith("go:")
             if redo:
                 action = action[3:]
@@ -938,14 +949,12 @@ class GiftBot:
         if command in {"/mailoff", "/mailon"}:
             self.mailing_preference(uid, command == "/mailoff")
         elif command == "/admin" and uid in self.admins:
-            if state.get("type") == "friend":
-                self.send(uid, "Выбор получателя закрыт.", remove=True)
+            self.close_friend_input(uid)
             self.admin.home(uid)
         elif command in {"/start", "/menu", "/cancel"}:
+            self.close_friend_input(uid)
             self.store.set_state(uid)
             self.store.cancel(uid)
-            if state.get("type") == "friend":
-                self.send(uid, "Выбор получателя закрыт.", remove=True)
             referral = self.store.referral(uid) if invited else None
             if referral and not referral["credited"]:
                 self.check_referral(user)

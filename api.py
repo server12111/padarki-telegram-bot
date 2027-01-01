@@ -336,20 +336,26 @@ def piarflow_offers(user, key, limit):
         })
     offers = []
     for item in items:
-        link = item.get("link")
-        parsed = sponsor_url(link)
-        if item.get("status") != "unsubscribed" or not parsed:
-            continue
-        alias = sponsor_alias(link)
-        tracker = piarflow_mini_app(parsed) or (parsed.hostname == "piarflow.com" and parsed.path == "/track")
-        if not alias and not tracker:
-            continue
-        entry = offer("piarflow", link, needs_action=True, name=item.get("name") or "",
-                      resource=item.get("channel_id") or item.get("chat_id"))
-        if tracker and not entry.resource and not entry.excluded:
-            entry = replace(entry, resource=link)
-        offers.append(entry)
+        if item.get("status") == "unsubscribed":
+            entry = piarflow_offer(item)
+            if entry:
+                offers.append(entry)
     return offers
+
+
+def piarflow_offer(item):
+    link = item.get("link")
+    parsed = sponsor_url(link)
+    if not parsed:
+        return None
+    tracker = piarflow_mini_app(parsed) or (parsed.hostname == "piarflow.com" and parsed.path == "/track")
+    if not sponsor_alias(link) and not tracker:
+        return None
+    entry = offer("piarflow", link, needs_action=True, name=item.get("name") or "",
+                  resource=item.get("channel_id") or item.get("chat_id"))
+    if tracker and not entry.resource and not entry.excluded:
+        return replace(entry, resource=link)
+    return entry
 
 
 def sponsor_api_problem(provider, error, key):
@@ -368,9 +374,12 @@ def piarflow_report(user, key, limit, tracked):
         try:
             items = piarflow_request(key, {"user_id": user["id"], "links": links}, check=True)
         except ApiError as error:
-            report.errors.append(sponsor_api_problem("piarflow", error, key))
+            if error.code != 404:
+                report.errors.append(sponsor_api_problem("piarflow", error, key))
+                return report
         except SponsorError:
             report.errors.append(SERVICES["piarflow"])
+            return report
         else:
             statuses = {item["link"]: item for item in items if isinstance(item.get("link"), str)}
             if any(statuses.get(link, {}).get("reason") == "block_twink" for link in links):
@@ -378,11 +387,21 @@ def piarflow_report(user, key, limit, tracked):
                 report.restricted.append(SERVICES["piarflow"])
                 return report
             for row in tracked:
-                status = statuses.get(row["url"], {}).get("status")
+                item = statuses.get(row["url"], {})
+                status = item.get("status")
                 if status == "subscribed":
                     report.confirmed.append(("piarflow", row["offer"]))
                 elif status == "not_counted":
                     report.discarded.append(("piarflow", row["offer"]))
+                elif status == "unsubscribed":
+                    entry = piarflow_offer(item)
+                    if entry and entry.needs_action:
+                        report.offers.append(replace(entry, key=row["offer"], resource=row["resource"]))
+                elif SERVICES["piarflow"] not in report.errors:
+                    report.errors.append(SERVICES["piarflow"])
+            if report.offers or report.errors:
+                report.responded.add("piarflow")
+                return report
     try:
         report.offers = piarflow_offers(user, key, limit)
         report.responded.add("piarflow")

@@ -397,9 +397,9 @@ class Store:
     def clear_sponsor_screen(self, uid):
         self.db.execute("DELETE FROM sponsor_screens WHERE user_id=?", (uid,))
 
-    def state(self, uid):
+    def state(self, uid, *, include_expired=False):
         row = self.db.execute("SELECT data, updated FROM states WHERE id=?", (uid,)).fetchone()
-        if row and row["updated"] >= time.time() - 1200:
+        if row and (include_expired or row["updated"] >= time.time() - 1200):
             return json.loads(row["data"])
         return {}
 
