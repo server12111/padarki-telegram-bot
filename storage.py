@@ -79,6 +79,10 @@ class Store:
                 guest INTEGER PRIMARY KEY REFERENCES referrals(guest),
                 next_try INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS referral_sponsor_queues (
+                guest INTEGER PRIMARY KEY REFERENCES referrals(guest),
+                offers TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS referral_spends (
                 guest INTEGER PRIMARY KEY REFERENCES referrals(guest), order_id TEXT NOT NULL REFERENCES orders(id)
             );
@@ -288,6 +292,23 @@ class Store:
             SELECT offer FROM referral_offers WHERE guest=? AND provider='piarflow' AND confirmed=-1
         """, (guest,))}
 
+    def sponsor_queue(self, guest):
+        row = self.db.execute("SELECT offers FROM referral_sponsor_queues WHERE guest=?", (guest,)).fetchone()
+        if not row:
+            return [], set()
+        batch = json.loads(row["offers"])
+        return batch["offers"], set(batch["refill"])
+
+    def set_sponsor_queue(self, guest, offers, refill=()):
+        if offers:
+            batch = {"offers": offers, "refill": sorted(refill)}
+            self.db.execute("""
+                INSERT INTO referral_sponsor_queues (guest, offers) VALUES (?, ?)
+                ON CONFLICT(guest) DO UPDATE SET offers=excluded.offers
+            """, (guest, json.dumps(batch, ensure_ascii=False)))
+        else:
+            self.db.execute("DELETE FROM referral_sponsor_queues WHERE guest=?", (guest,))
+
     def claim_tgrass_refresh(self, guest, cooldown):
         now = int(time.time())
         return bool(self.db.execute("""
@@ -299,6 +320,9 @@ class Store:
     def defer_tgrass_refresh(self, guest, delay):
         self.db.execute("UPDATE referral_tgrass_refresh SET next_try=MAX(next_try, ?) WHERE guest=?",
                         (int(time.time()) + delay, guest))
+
+    def complete_tgrass_refresh(self, guest):
+        self.db.execute("DELETE FROM referral_tgrass_refresh WHERE guest=?", (guest,))
 
     def record_referral_offers(self, guest, offered, confirmed, *, excluded_providers=(), discarded=()):
         with self.transaction():
@@ -336,6 +360,7 @@ class Store:
             if not referral or referral["verified"] < max(1, minimum):
                 return False
             owner, target = referral["owner"], referral["target"]
+            self.set_sponsor_queue(guest, ())
             self.db.execute("UPDATE referrals SET credited=1 WHERE guest=?", (guest,))
             available = self.balance(owner, minimum)[1]
             progress = f"\n{label}: {min(available, cost)}/{cost}. Осталось: {max(0, cost - available)}." if cost else f"\nДоступно приглашений: {available}."

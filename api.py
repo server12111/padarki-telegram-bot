@@ -190,6 +190,7 @@ class SponsorReport:
     unavailable: set = field(default_factory=set)
     responded: set = field(default_factory=set)
     discarded: list = field(default_factory=list)
+    piarflow_batch_missing: bool = False
 
     def pending_offers(self, *, verified=(), additional=(), provider=None):
         pending = []
@@ -367,7 +368,7 @@ def sponsor_api_problem(provider, error, key):
     return problem
 
 
-def piarflow_report(user, key, limit, tracked):
+def piarflow_report(user, key, limit, tracked, issue=True):
     report = SponsorReport([], [], [])
     links = list(dict.fromkeys(row["url"] for row in tracked))
     if links:
@@ -376,7 +377,11 @@ def piarflow_report(user, key, limit, tracked):
         except ApiError as error:
             if error.code != 404:
                 report.errors.append(sponsor_api_problem("piarflow", error, key))
+                if error.code in {401, 403}:
+                    report.unavailable.add("piarflow")
                 return report
+            report.piarflow_batch_missing = True
+            report.discarded.extend(("piarflow", row["offer"]) for row in tracked)
         except SponsorError:
             report.errors.append(SERVICES["piarflow"])
             return report
@@ -402,11 +407,16 @@ def piarflow_report(user, key, limit, tracked):
             if report.offers or report.errors:
                 report.responded.add("piarflow")
                 return report
+    if not issue:
+        report.responded.add("piarflow")
+        return report
     try:
         report.offers = piarflow_offers(user, key, limit)
         report.responded.add("piarflow")
     except ApiError as error:
         report.errors.append(sponsor_api_problem("piarflow", error, key))
+        if error.code in {401, 403}:
+            report.unavailable.add("piarflow")
     except SponsorError:
         report.errors.append(SERVICES["piarflow"])
     return report
@@ -453,14 +463,14 @@ def provider_report(provider, user, key, limit, tracked, excluded_ids):
     return offers, proof, None
 
 
-def sponsor_report(user, enabled, tracked=(), *, excluded_ids=()):
+def sponsor_report(user, enabled, tracked=(), *, excluded_ids=(), issue_piarflow=True):
     report = SponsorReport([], [], [])
     if not enabled:
         return report
     with ThreadPoolExecutor(max_workers=len(enabled)) as pool:
         calls = {
             name: pool.submit(
-                piarflow_report, user, key, limit, [row for row in tracked if row["provider"] == name]
+                piarflow_report, user, key, limit, [row for row in tracked if row["provider"] == name], issue_piarflow
             ) if name == "piarflow" else pool.submit(
                 provider_report, name, user, key, limit,
                 [row for row in tracked if row["provider"] == name], excluded_ids
@@ -478,6 +488,8 @@ def sponsor_report(user, enabled, tracked=(), *, excluded_ids=()):
                     report.restricted.extend(result.restricted)
                     report.responded.update(result.responded)
                     report.discarded.extend(result.discarded)
+                    report.unavailable.update(result.unavailable)
+                    report.piarflow_batch_missing = result.piarflow_batch_missing
                     continue
                 offers, proof, problem = result
                 report.offers.extend(offers)

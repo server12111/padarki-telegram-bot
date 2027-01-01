@@ -5,6 +5,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 from getpass import getpass
 from itertools import zip_longest
 from secrets import randbelow
@@ -13,7 +14,7 @@ from urllib.parse import urlencode
 
 from admin import Admin, STATUS, button
 from api import (
-    ApiError, Telegram, confirm_telegram_memberships, inspect_sponsors,
+    ApiError, Offer, SponsorReport, Telegram, confirm_telegram_memberships, inspect_sponsors,
     reset_tgrass_offers, sponsor_action, sponsor_report, tgrass_accessible,
 )
 from broadcast import run_mailings
@@ -26,6 +27,7 @@ USERNAME = re.compile(r"@?([a-zA-Z0-9_]{4,32})")
 ORDER = re.compile(r"[0-9a-f]{20}")
 REF_LINK = re.compile(r"r_([0-9]{1,16})(?:_(b|ny|(?:15|25|50|100)_[0-9]{1,24}))?")
 PAGE_SIZE = 40
+SPONSOR_PAGE_SIZE = 10
 TGRASS_CHECK_INTERVAL = 300
 TGRASS_REFRESH_INTERVAL = 60
 GIFT_NAMES = {
@@ -273,11 +275,11 @@ class GiftBot:
                 for name in SERVICES
                 if (key := self.service_key(name))}
 
-    def live_sponsor_report(self, user, enabled, tracked=(), *, verified_rows=()):
+    def live_sponsor_report(self, user, enabled, tracked=(), *, verified_rows=(), issue_piarflow=True):
         setup = {name: config for name, config in enabled.items()
                  if name != "tgrass" or self.tgrass_ready is not False or self.tgrass_key != config[0]}
         excluded_ids = sorted({row["resource"][3:] for row in verified_rows if row["resource"].startswith("id:")})
-        report = sponsor_report(user, setup, tracked, excluded_ids=excluded_ids)
+        report = sponsor_report(user, setup, tracked, excluded_ids=excluded_ids, issue_piarflow=issue_piarflow)
         if "tgrass" in enabled and "tgrass" not in setup:
             report.errors.append(SERVICES["tgrass"])
         if "tgrass" in report.unavailable:
@@ -308,16 +310,39 @@ class GiftBot:
                 self.store.defer_tgrass_refresh(uid, error.retry_after)
             LOG.info("Не удалось обновить задания Tgrass (%s)", error)
             return None
-        return self.live_sponsor_report(user, {"tgrass": configuration}, verified_rows=verified_rows)
+        refreshed = self.live_sponsor_report(user, {"tgrass": configuration}, verified_rows=verified_rows)
+        if refreshed.pending_offers(verified=verified_rows):
+            self.store.complete_tgrass_refresh(uid)
+        return refreshed
+
+    @staticmethod
+    def order_sponsors(offers):
+        offers = tuple(offers)
+        grouped = ([item for item in offers if item.provider == service] for service in SERVICES)
+        return [item for pair in zip_longest(*grouped) for item in pair if item is not None]
 
     @staticmethod
     def sponsor_rows(offers):
         icon, fallback = BUTTON_ICONS["link"]
-        grouped = ([item for item in offers if item.provider == service] for service in SERVICES)
-        ordered = [item for pair in zip_longest(*grouped) for item in pair if item is not None]
         buttons = [{"text": item.label, "url": item.url, "icon_custom_emoji_id": icon, "_fallback": fallback}
-                   for item in ordered]
+                   for item in offers]
         return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+    @staticmethod
+    def remaining_sponsors(queued, report, enabled, blocked, verified_rows, discarded):
+        live = {(item.provider, item.key): item for item in report.offers}
+        remaining = []
+        for item in queued:
+            if item.provider not in enabled or item.provider in blocked or item.provider in report.unavailable:
+                continue
+            if item.provider == "piarflow" and (item.key in discarded or report.piarflow_batch_missing):
+                continue
+            current = live.get((item.provider, item.key))
+            if current is not None:
+                remaining.append(current)
+            elif item.provider == "piarflow" or item.provider not in report.responded:
+                remaining.append(item)
+        return SponsorReport(remaining, [], []).pending_offers(verified=verified_rows)
 
     @staticmethod
     def user_label(user):
@@ -331,10 +356,13 @@ class GiftBot:
             self.menu(uid)
             return
         enabled = self.sponsor_services()
+        saved_offers, refill = self.store.sponsor_queue(uid)
+        queued = [Offer(**item) for item in saved_offers]
         tracked = [row for row in self.store.referral_offers(uid) if row["provider"] in enabled]
         previously_verified = self.store.referral_offers(uid, confirmed=True)
         to_check = tracked if checked else [row for row in tracked if row["provider"] == "piarflow"]
-        report = self.live_sponsor_report(user, enabled, to_check, verified_rows=previously_verified)
+        report = self.live_sponsor_report(user, enabled, to_check, verified_rows=previously_verified,
+                                          issue_piarflow=not queued)
         blocked = {name for name, label in SERVICES.items() if label in report.restricted}
         tracked = [row for row in tracked if row["provider"] not in blocked]
         tracked_keys = {(row["provider"], row["offer"]) for row in tracked}
@@ -346,34 +374,49 @@ class GiftBot:
                                                      discarded=report.discarded)
         verified_rows = [row for row in self.store.referral_offers(uid, confirmed=True)
                          if row["provider"] in SERVICES and row["provider"] not in blocked]
-        if "piarflow" in enabled:
-            discarded = self.store.discarded_piarflow_offers(uid)
-            report.offers = [item for item in report.offers if item.provider != "piarflow" or item.key not in discarded]
-        pending = report.pending_offers(verified=verified_rows)
-        errors = report.errors
-        restricted = report.restricted
-        deferred = bool(errors or restricted)
+        discarded = self.store.discarded_piarflow_offers(uid) if "piarflow" in enabled else set()
+        report.offers = [item for item in report.offers if item.provider != "piarflow" or item.key not in discarded]
+        pending = self.remaining_sponsors(queued, report, enabled, blocked, verified_rows, discarded)
         target = referral["target"]
         cost, minimum = terms(self.cfg, target)
         name = self.user_label(user)
-        if verified >= minimum:
+        additional = []
+        errors = list(report.errors)
+        restricted = list(report.restricted)
+        if not pending:
+            requested = enabled.keys() if verified < minimum else refill & enabled.keys()
+            refreshed_reports = []
+            if queued and "piarflow" in requested and "piarflow" in report.responded and "piarflow" not in blocked:
+                refreshed_reports.append(self.live_sponsor_report(user, {"piarflow": enabled["piarflow"]}))
+            if "tgrass" in requested:
+                refreshed = self.refresh_tgrass_sponsors(user, enabled["tgrass"], report, verified_rows)
+                if refreshed is not None:
+                    refreshed_reports.append(refreshed)
+            for refreshed in refreshed_reports:
+                additional.extend(item for item in refreshed.offers
+                                  if item.provider != "piarflow" or item.key not in discarded)
+                errors.extend(refreshed.errors)
+                restricted.extend(refreshed.restricted)
+            restricted_providers = {name for name, label in SERVICES.items() if label in restricted}
+            fresh = SponsorReport([item for item in (*report.offers, *additional)
+                                   if item.provider in requested and item.provider not in restricted_providers], [], [])
+            pending = self.order_sponsors(fresh.pending_offers(verified=verified_rows))
+            refill = {provider for provider in requested
+                      if len(fresh.pending_offers(verified=verified_rows, provider=provider)) >= enabled[provider][1]}
+        if verified >= minimum and not pending:
             self.store.credit_referral(uid, name, title(self.cfg, target), cost, minimum,
-                                       self.watch_rules(referral["owner"]))
+                                        self.watch_rules(referral["owner"]))
             self.close_sponsor_screen(uid, edit_message_id)
             if checked:
                 self.custom_action(uid, "check")
             self.menu(uid, "Приглашение засчитано.")
             return
-        additional = ()
-        if verified < minimum and "tgrass" in enabled:
-            refreshed = self.refresh_tgrass_sponsors(user, enabled["tgrass"], report, verified_rows)
-            if refreshed is not None:
-                additional = refreshed.offers
-                pending = report.pending_offers(verified=verified_rows, additional=additional)
-                errors = [*errors, *refreshed.errors]
-                restricted = [*restricted, *refreshed.restricted]
-                deferred = bool(errors or restricted)
-        progress = f"\n\nДля зачёта приглашения подтверждено подписок: {verified}/{minimum}."
+        self.store.set_sponsor_queue(uid, [asdict(item) for item in pending], refill)
+        deferred = bool(errors or restricted)
+        page = pending[:SPONSOR_PAGE_SIZE]
+        progress = f"\n\nПодтверждено подписок: {verified}. Минимум для зачёта: {minimum}."
+        if len(pending) > len(page):
+            progress += f"\nПосле этой части ещё заданий: {len(pending) - len(page)}."
         if minimum > verified and checked and not deferred:
             self.store.queue_ref_event(
                 uid, f"short:{verified}:{minimum}", referral["owner"],
@@ -384,7 +427,7 @@ class GiftBot:
             self.show_sponsor_screen(uid, f"{names} не выдал задания для этого аккаунта." + progress,
                                      [self.back()], legacy_message_id=edit_message_id)
             return
-        rows = self.sponsor_rows(pending)
+        rows = self.sponsor_rows(page)
         rows.append([self.nav("check", "go:ref_entry") if pending else
                      self.nav("check", "go:ref_entry", text="Обновить задания")])
         if pending:
@@ -401,9 +444,14 @@ class GiftBot:
         rows.append(self.back())
         shown = self.show_sponsor_screen(uid, message + progress, rows, legacy_message_id=edit_message_id)
         if shown:
-            shown_actions = {sponsor_action(item.url) for item in pending}
-            offered = [(item.provider, item.key, item.resource, item.url) for item in (*report.offers, *additional)
-                       if item.needs_action and item.key and item.resource and sponsor_action(item.url) in shown_actions]
+            shown_actions = {sponsor_action(item.url) for item in page}
+            shown_links = {item.url for item in page}
+            offered = dict.fromkeys(
+                (item.provider, item.key, item.resource, item.url)
+                for item in (*page, *report.offers, *additional)
+                if item.needs_action and item.key and item.resource
+                and (item.url in shown_links if item.provider == "piarflow" else sponsor_action(item.url) in shown_actions)
+            )
             if offered:
                 self.store.record_referral_offers(uid, offered, (), excluded_providers=blocked)
 
