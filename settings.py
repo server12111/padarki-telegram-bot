@@ -4,8 +4,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PRICES = (15, 25, 50, 100)
-SERVICES = {"botohub": "BotoHub", "tgrass": "Tgrass"}
-SPONSOR_LIMITS = {"botohub": (30, 50), "tgrass": (10, 10)}
+SERVICES = {"botohub": "BotoHub", "tgrass": "Tgrass", "piarflow": "PiarFlow"}
+SPONSOR_LIMITS = {"botohub": (30, 50), "tgrass": (10, 10), "piarflow": (3, 10)}
 COLORS = {"default", "primary", "success", "danger"}
 GIFT_EMOJIS = {
     "🚀": "5283080528818360566", "💝": "5283228279988309088",
@@ -25,20 +25,20 @@ BUTTON_ICONS = {
 
 # Название, цвет, custom emoji из файла пользователя, обычный эмодзи для отката.
 BUTTONS = {
-    "bear": ("Новый мишка", "success", "53979155559037785261", "🧸"),
+    "bear": ("Новый мишка", "primary", "53979155559037785261", "🧸"),
     "ny": ("Новогодний мишка", "danger", GIFT_EMOJIS["🧸"], "🧸"),
     "gifts": ("Подарки", "primary", "5199749070830197566", "🎁"),
-    "refs": ("Приглашения", "default", "5372926953978341366", "👥"),
+    "refs": ("Приглашения", "primary", "5372926953978341366", "👥"),
     "share": ("Поделиться ссылкой", "primary", "5375129357373165375", "🔗"),
-    "check": ("Проверить подписку", "success", "5427009714745517609", "✅"),
-    "self": ("Себе", "success", "5373012449597335010", "👤"),
+    "check": ("Проверить подписку", "primary", "5427009714745517609", "✅"),
+    "self": ("Себе", "primary", "5373012449597335010", "👤"),
     "friend": ("Другу", "primary", "5372926953978341366", "👥"),
-    "claim": ("Получить мишку", "success", "53979155559037785261", "🧸"),
-    "claim_ny": ("Получить новогоднего мишку", "success", GIFT_EMOJIS["🧸"], "🧸"),
+    "claim": ("Получить мишку", "primary", "53979155559037785261", "🧸"),
+    "claim_ny": ("Получить новогоднего мишку", "danger", GIFT_EMOJIS["🧸"], "🧸"),
     "keep_saving": ("Продолжить копить", "primary", "5372926953978341366", "👥"),
-    "withdraw": ("Вывести", "success", BUTTON_ICONS["gift"][0], "🎁"),
-    "confirm": ("Подтвердить заявку", "success", BUTTON_ICONS["check"][0], "✅"),
-    "back": ("Назад", "default", BUTTON_ICONS["back"][0], "‹"),
+    "withdraw": ("Вывести", "primary", BUTTON_ICONS["gift"][0], "🎁"),
+    "confirm": ("Подтвердить заявку", "primary", BUTTON_ICONS["check"][0], "✅"),
+    "back": ("Назад", "primary", BUTTON_ICONS["back"][0], "‹"),
     "cancel": ("Отмена", "danger", BUTTON_ICONS["cancel"][0], "❌"),
 }
 HIDDEN_BUTTONS = {"bear", "claim"}

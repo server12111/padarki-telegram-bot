@@ -1,7 +1,7 @@
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
@@ -55,7 +55,7 @@ def post(url, payload, source, headers=None, timeout=10):
             data = json.loads(body)
         except (ValueError, UnicodeError):
             data = {}
-        description = (data.get("description") or data.get("detail") or "") if isinstance(data, dict) else ""
+        description = (data.get("description") or data.get("detail") or data.get("message") or "") if isinstance(data, dict) else ""
         delay = retry_delay(data) if isinstance(data, dict) else 0
         raise ApiError(source, error.code, str(description), delay) from None
     except (URLError, HTTPException, OSError, ValueError):
@@ -105,12 +105,20 @@ def sponsor_url(value):
     return None
 
 
+def piarflow_mini_app(url):
+    return (url.hostname in {"t.me", "telegram.me", "www.t.me", "www.telegram.me"}
+            and url.path.strip("/").casefold() == "piarflowbot"
+            and "startapp" in parse_qs(url.query))
+
+
 def sponsor_alias(url):
     parsed = sponsor_url(url)
     if not parsed:
         return ""
     if parsed.hostname in {"telegram.me", "t.me", "www.t.me", "www.telegram.me"}:
         address = parsed.path.strip("/")
+        if piarflow_mini_app(parsed):
+            return ""
         if address.startswith("addlist/"):
             return "folder:" + address.split("/", 1)[1]
         if address.startswith("joinchat/"):
@@ -173,6 +181,7 @@ class SponsorReport:
     restricted: list = field(default_factory=list)
     unavailable: set = field(default_factory=set)
     responded: set = field(default_factory=set)
+    discarded: list = field(default_factory=list)
 
     def pending_offers(self, *, verified=(), additional=(), provider=None):
         unique = {}
@@ -180,7 +189,9 @@ class SponsorReport:
         verified_actions = {(row["provider"], row["offer"]) for row in verified}
         verified_links = {row["url"] for row in verified}
         for offer in (*self.offers, *additional):
-            if not offer.needs_action or (provider is not None and offer.provider != provider):
+            if not (offer.needs_action and offer.resource and offer.key) or (
+                provider is not None and offer.provider != provider
+            ):
                 continue
             deep_link = sponsor_start_link(offer.url)
             if deep_link:
@@ -212,10 +223,14 @@ def offer(provider, url, *, key="", resource="", name="", needs_action=False, co
                  excluded=needs_action and not eligible)
 
 
-def botohub_tasks(user, key, limit):
-    data = post("https://botohub.me/get-tasks-extended", {
+def botohub_tasks(user, key, limit, *, excluded_ids=()):
+    payload = {
         "chat_id": user["id"], "max_op": limit, "only_has_check": True,
-    }, "BotoHub", {"Auth": key, "User-Agent": "Padarki-TelegramBot/1.0"})
+    }
+    if excluded_ids:
+        payload["excluded_ids"] = excluded_ids
+    data = post("https://botohub.me/get-tasks-extended", payload,
+                "BotoHub", {"Auth": key, "User-Agent": "Padarki-TelegramBot/1.0"})
     if data.get("fake") is True:
         raise SponsorRestriction("BotoHub")
     tasks = data.get("tasks")
@@ -236,13 +251,16 @@ def botohub_tasks(user, key, limit):
 TGRASS_STATUSES = {"ok", "no_offers", "not_ok"}
 
 
-def tgrass_response(user, key, limit):
+def tgrass_response(user, key, limit, *, excluded_ids=()):
     payload = {
         "tg_user_id": user["id"], "is_premium": bool(user.get("is_premium")),
         "lang": user.get("language_code") or "ru", "offers_limit": limit,
     }
     if user.get("username"):
         payload["tg_login"] = user["username"]
+    excluded_channels = [resource for resource in excluded_ids if resource.startswith("-")]
+    if excluded_channels:
+        payload["exclude_channels"] = excluded_channels
     return post("https://tgrass.space/offers", payload, "Tgrass", {"Auth": key}, timeout=4)
 
 
@@ -255,8 +273,8 @@ def tgrass_accessible(admin_id, key):
         return False
 
 
-def tgrass_tasks(user, key, limit):
-    data = tgrass_response(user, key, limit)
+def tgrass_tasks(user, key, limit, *, excluded_ids=()):
+    data = tgrass_response(user, key, limit, excluded_ids=excluded_ids)
     if data.get("is_fake") is True:
         raise SponsorRestriction("Tgrass")
     if data.get("status") not in TGRASS_STATUSES:
@@ -279,6 +297,89 @@ def tgrass_tasks(user, key, limit):
 
 def reset_tgrass_offers(uid, key):
     post("https://tgrass.space/reset_offers", {"tg_user_id": uid}, "Tgrass", {"Auth": key}, timeout=4)
+
+
+PIARFLOW_URL = "https://piarflow.com/v1/sponsors"
+
+
+def piarflow_request(key, payload, *, check=False):
+    data = post(PIARFLOW_URL + ("/check" if check else ""), payload,
+                "PiarFlow", {"Authorization": f"Bearer {key}"}, timeout=5)
+    items = data.get("sponsors")
+    if data.get("status") != "ok" or not isinstance(items, list):
+        raise SponsorError("PiarFlow")
+    return [item for item in items if isinstance(item, dict)]
+
+
+def piarflow_offers(user, key, limit):
+    payload = {"user_id": user["id"], "chat_id": user["id"], "max_sponsors": limit}
+    try:
+        items = piarflow_request(key, payload)
+    except ApiError as error:
+        if error.code not in {400, 422}:
+            raise
+        # Bots registered without a Telegram token require these profile fields.
+        items = piarflow_request(key, {
+            **payload, "first_name": user.get("first_name"), "username": user.get("username"),
+            "language_code": user.get("language_code"), "bio": None,
+        })
+    offers = []
+    for item in items:
+        link = item.get("link")
+        parsed = sponsor_url(link)
+        if item.get("status") != "unsubscribed" or not parsed:
+            continue
+        alias = sponsor_alias(link)
+        tracker = piarflow_mini_app(parsed) or (parsed.hostname == "piarflow.com" and parsed.path == "/track")
+        if not alias and not tracker:
+            continue
+        entry = offer("piarflow", link, needs_action=True, name=item.get("name") or "",
+                      resource=item.get("channel_id") or item.get("chat_id"))
+        if tracker and not entry.resource and not entry.excluded:
+            entry = replace(entry, resource=link)
+        offers.append(entry)
+    return offers
+
+
+def sponsor_api_problem(provider, error, key):
+    diagnostic = error.description.replace(key, "[скрыто]") if key else error.description
+    detail = f" · {diagnostic[:80]}" if diagnostic else ""
+    problem = f"{SERVICES[provider]} · HTTP {error.code}{detail}" if error.code else SERVICES[provider]
+    if error.code == 401:
+        problem += "\nСервис отклонил API-ключ. Проверь ключ в кабинете сервиса и обнови его в админке."
+    return problem
+
+
+def piarflow_report(user, key, limit, tracked):
+    report = SponsorReport([], [], [])
+    links = list(dict.fromkeys(row["url"] for row in tracked))
+    if links:
+        try:
+            items = piarflow_request(key, {"user_id": user["id"], "links": links}, check=True)
+        except ApiError as error:
+            report.errors.append(sponsor_api_problem("piarflow", error, key))
+        except SponsorError:
+            report.errors.append(SERVICES["piarflow"])
+        else:
+            statuses = {item["link"]: item for item in items if isinstance(item.get("link"), str)}
+            if any(statuses.get(link, {}).get("reason") == "block_twink" for link in links):
+                report.discarded.extend(("piarflow", row["offer"]) for row in tracked)
+                report.restricted.append(SERVICES["piarflow"])
+                return report
+            for row in tracked:
+                status = statuses.get(row["url"], {}).get("status")
+                if status == "subscribed":
+                    report.confirmed.append(("piarflow", row["offer"]))
+                elif status == "not_counted":
+                    report.discarded.append(("piarflow", row["offer"]))
+    try:
+        report.offers = piarflow_offers(user, key, limit)
+        report.responded.add("piarflow")
+    except ApiError as error:
+        report.errors.append(sponsor_api_problem("piarflow", error, key))
+    except SponsorError:
+        report.errors.append(SERVICES["piarflow"])
+    return report
 
 
 TASKS = {"botohub": botohub_tasks, "tgrass": tgrass_tasks}
@@ -304,8 +405,8 @@ def verify_tgrass(user, key, tracked):
     return [proof for proof, _ in results if proof], any(error for _, error in results)
 
 
-def provider_report(provider, user, key, limit, tracked):
-    offers = TASKS[provider](user, key, limit)
+def provider_report(provider, user, key, limit, tracked, excluded_ids):
+    offers = TASKS[provider](user, key, limit, excluded_ids=excluded_ids)
     proof = [(provider, item.key) for item in offers if item.confirmed and item.key]
     if tracked and provider == "tgrass":
         verified = {key for _, key in proof}
@@ -322,20 +423,33 @@ def provider_report(provider, user, key, limit, tracked):
     return offers, proof, None
 
 
-def sponsor_report(user, enabled, tracked=()):
+def sponsor_report(user, enabled, tracked=(), *, excluded_ids=()):
     report = SponsorReport([], [], [])
     if not enabled:
         return report
     with ThreadPoolExecutor(max_workers=len(enabled)) as pool:
         calls = {
-            name: pool.submit(provider_report, name, user, key, limit,
-                              [row for row in tracked if row["provider"] == name])
+            name: pool.submit(
+                piarflow_report, user, key, limit, [row for row in tracked if row["provider"] == name]
+            ) if name == "piarflow" else pool.submit(
+                provider_report, name, user, key, limit,
+                [row for row in tracked if row["provider"] == name], excluded_ids
+            )
             for name, (key, limit) in enabled.items() if key
         }
-        for name in enabled:
+        for name, call in calls.items():
             problem = None
             try:
-                offers, proof, problem = calls[name].result()
+                result = call.result()
+                if name == "piarflow":
+                    report.offers.extend(result.offers)
+                    report.confirmed.extend(result.confirmed)
+                    report.errors.extend(result.errors)
+                    report.restricted.extend(result.restricted)
+                    report.responded.update(result.responded)
+                    report.discarded.extend(result.discarded)
+                    continue
+                offers, proof, problem = result
                 report.offers.extend(offers)
                 report.confirmed.extend(proof)
                 report.responded.add(name)
@@ -344,10 +458,7 @@ def sponsor_report(user, enabled, tracked=()):
             except ApiError as error:
                 if error.code in {401, 403}:
                     report.unavailable.add(name)
-                key = enabled[name][0]
-                diagnostic = error.description.replace(key, "[скрыто]") if key else error.description
-                detail = f" · {diagnostic[:80]}" if diagnostic else ""
-                problem = f"{SERVICES[name]} · HTTP {error.code}{detail}" if error.code else SERVICES[name]
+                problem = sponsor_api_problem(name, error, enabled[name][0])
             except (SponsorError, KeyError, TypeError, AttributeError, ValueError):
                 problem = SERVICES[name]
             if problem:
@@ -364,6 +475,8 @@ def inspect_sponsors(user, enabled):
 def confirm_telegram_memberships(telegram, uid, tracked):
     by_chat = {}
     for row in tracked:
+        if row["provider"] == "piarflow":
+            continue
         resource = row["resource"]
         alias = sponsor_alias(row["url"])
         if alias.startswith("folder:") or sponsor_start_link(row["url"]):

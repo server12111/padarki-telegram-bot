@@ -51,7 +51,13 @@ class Admin:
         name, prompt = FIELDS[field]
         value = self.bot.cfg[field]
         if field.startswith("key_"):
-            value = "задан" if self.bot.service_key(field[4:]) else "отсутствует"
+            if value and value.strip():
+                value = "сохранён в админке"
+                prompt += "\nКлюч из админки имеет приоритет над настройкой сервера."
+            elif self.bot.service_key(field[4:]):
+                value = "взят из переменных окружения сервера"
+            else:
+                value = "отсутствует"
         elif field.startswith("photo_"):
             value = "загружено" if value else "пусто"
         elif isinstance(value, list):
@@ -79,10 +85,10 @@ class Admin:
         gifts = [gift for gift in self.bot.catalog(refresh=True).values() if self.bot.gift_icon(gift) != "🧸"]
         page = min(page, max(0, (len(gifts) - 1) // 12))
         block = gifts[page * 12:(page + 1) * 12]
+        selected = self.bot.cfg[SPECIAL[slot][0]] if slot in SPECIAL else ""
         rows = pairs([self.bot.gift_button(
-            gift, f"{self.bot.gift_name(gift)} · {gift['star_count']} зв.",
+            gift, f"{'✓ ' if gift['id'] == selected else ''}{self.bot.gift_name(gift)} · {gift['star_count']} зв.",
             f"a:gift_cfg:{gift['id']}" if slot == "edit" else f"a:pick:{slot}:{gift['id']}",
-            "success" if slot in SPECIAL and self.bot.cfg[SPECIAL[slot][0]] == gift["id"] else "primary",
         ) for gift in block])
         nav = []
         if page:
@@ -137,6 +143,8 @@ class Admin:
             self.store.reset_setting(key)
         else:
             self.store.configure(key, value)
+        if field in {"cost", "minimum"}:
+            self.bot.refresh_gift_watches()
         self.store.set_state(uid)
         self.bot.send(uid, "Сохранено.", back)
 
@@ -193,12 +201,18 @@ class Admin:
             self.bot.send(uid, str(error), [self.back()])
             return
         self.store.configure(field, value)
+        if field.startswith(("cost_", "min_")):
+            self.bot.refresh_gift_watches()
         self.store.set_state(uid)
         prefix, _, design = field.partition("_")
         rows = [[button("‹ К оформлению кнопки", f"a:design:{design}")]] if (
             prefix in {"label", "text", "photo", "emoji", "color"} and design in BUTTONS) else [self.back()]
         if field in {"admin_channel_id", "payments_channel_id", "payments_channel_link"}:
             rows = [[button("‹ К каналам", "a:channels")]]
+        if field.startswith("key_"):
+            service = field[4:]
+            rows = [[button("Проверить ответ сервиса", f"a:probe:{service}")],
+                    [button("К сервису", f"a:svc:{service}")]]
         self.bot.send(uid, "Сохранено.", rows)
 
     def mailing_input(self, msg):
@@ -257,13 +271,13 @@ class Admin:
                 rows.append([button("Взять в работу", f"a:take_order:{order_id}", "primary")])
             elif manual["assignee"] == uid:
                 rows.extend([
-                    [button("Отметить выданным", f"a:manual_review:sent:{order_id}", "success"),
+                    [button("Отметить выданным", f"a:manual_review:sent:{order_id}"),
                      button("Отклонить", f"a:manual_review:released:{order_id}", "danger")],
                     [button("Вернуть в очередь", f"a:unassign_order:{order_id}")],
                 ])
         if row["status"] == "review":
             rows += [
-                [button("Подтвердить по истории списаний", f"a:review:sent:{order_id}", "success")],
+                [button("Подтвердить по истории списаний", f"a:review:sent:{order_id}")],
                 [button("Вернуть приглашения", f"a:review:released:{order_id}", "danger")],
             ]
         gift = manual["gift_label"] if manual else f"{row['gift']} · {row['stars']} ⭐"
@@ -271,6 +285,8 @@ class Admin:
                 f"Получатель: {row['recipient_label']}\nTelegram ID: {row['recipient']}\n"
                 f"Заказал: {manual['owner_label'] if manual else row['owner']}\n"
                 f"Приглашения: {row['cost']} · подписок от каждого: {row['min_sponsors']}")
+        if valid_id(row["gift"]):
+            text += f"\nID подарка: {row['gift']}"
         if manual and manual["assignee"]:
             text += f"\nВыдаёт: {self.store.user_label(manual['assignee'])}"
         self.bot.send(uid, text, [*rows, [button("‹ К заявкам", "a:orders")]])
@@ -356,7 +372,7 @@ class Admin:
             if gift:
                 self.bot.preview_gift(uid, gift)
                 self.bot.send(uid, f"{self.bot.gift_icon(gift)} {gift['star_count']} ⭐ · {gift_id}", [
-                    [button(f"Назначить: {SPECIAL[slot][1]}", f"a:bear_yes:{slot}:{gift_id}", "success")],
+                    [button(f"Назначить: {SPECIAL[slot][1]}", f"a:bear_yes:{slot}:{gift_id}", "danger")],
                     [button("‹ К каталогу", f"a:catalog:{slot}:0")],
                 ])
             else:
@@ -405,6 +421,10 @@ class Admin:
                 [button("Проверить ответ сервиса", f"a:probe:{arg}")], self.back(),
             ])
         elif command == "probe" and arg in SERVICES:
+            if not self.bot.service_key(arg):
+                self.bot.send(uid, f"Добавь API-ключ {SERVICES[arg]} для проверки.",
+                              [[button("К сервису", f"a:svc:{arg}")], self.back()])
+                return
             links, errors = self.bot.sponsors(user, [arg])
             if errors:
                 message = "Сервис не дал результата.\n" + "\n".join(errors)
@@ -462,12 +482,14 @@ class Admin:
             if status in {"sent", "released"} and manual and row["status"] == "manual" and manual["assignee"] == uid:
                 label = "Я выдал подарок" if status == "sent" else "Отклонить и вернуть приглашения"
                 self.bot.send(uid, f"{manual['gift_label']}\nПолучатель: {row['recipient_label']}", [
-                    [button(label, f"a:manual_done:{status}:{order}", "success" if status == "sent" else "danger")],
+                    [button(label, f"a:manual_done:{status}:{order}", "primary" if status == "sent" else "danger")],
                     [button("‹ К заявке", f"a:order:{order}")],
                 ])
         elif command == "manual_done":
             status, _, order = arg.partition(":")
-            self.store.close_manual_order(order, uid, status)
+            if self.store.close_manual_order(order, uid, status) and status == "released":
+                owner = self.store.order(order)["owner"]
+                self.store.ready_watches(owner, self.bot.watch_rules(owner))
             self.order_details(uid, order)
         elif command == "review":
             status, _, order = arg.partition(":")

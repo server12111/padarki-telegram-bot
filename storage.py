@@ -77,7 +77,7 @@ class Store:
             );
             CREATE TABLE IF NOT EXISTS referral_tgrass_refresh (
                 guest INTEGER PRIMARY KEY REFERENCES referrals(guest),
-                last_offer_count INTEGER NOT NULL DEFAULT 0, next_try INTEGER NOT NULL DEFAULT 0
+                next_try INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS referral_spends (
                 guest INTEGER PRIMARY KEY REFERENCES referrals(guest), order_id TEXT NOT NULL REFERENCES orders(id)
@@ -111,6 +111,13 @@ class Store:
         self.migrate_referrals()
         self.migrate_manual_orders()
         self.migrate_verified_referrals()
+        self.migrate_menu_colors()
+
+    def migrate_menu_colors(self):
+        name = "menu_colors_v1"
+        with self.transaction():
+            if self.db.execute("INSERT OR IGNORE INTO migrations VALUES (?)", (name,)).rowcount:
+                self.db.execute("DELETE FROM settings WHERE key IN ('color_ny', 'color_gifts', 'color_refs')")
 
     def migrate_verified_referrals(self):
         name = "verified_referrals_v1"
@@ -276,28 +283,33 @@ class Store:
             SELECT * FROM referral_offers WHERE guest=? AND confirmed=? ORDER BY rowid DESC LIMIT 90
         """, (guest, int(confirmed))).fetchall()
 
-    def tgrass_refresh_due(self, guest):
-        row = self.db.execute("""
-            SELECT COUNT(*) AS offer_count
-            FROM referral_offers AS o LEFT JOIN referral_tgrass_refresh AS r ON r.guest=o.guest
-            WHERE o.guest=? AND o.provider='tgrass' AND o.confirmed=1 AND COALESCE(r.next_try,0)<=?
-            GROUP BY o.guest HAVING COUNT(*)>COALESCE(r.last_offer_count,0)
-        """, (guest, int(time.time()))).fetchone()
-        return row["offer_count"] if row else 0
+    def discarded_piarflow_offers(self, guest):
+        return {row["offer"] for row in self.db.execute("""
+            SELECT offer FROM referral_offers WHERE guest=? AND provider='piarflow' AND confirmed=-1
+        """, (guest,))}
 
-    def settle_tgrass_refresh(self, guest, offer_count, *, retry_after=0):
-        self.db.execute("""
-            INSERT INTO referral_tgrass_refresh (guest, last_offer_count, next_try) VALUES (?, ?, ?)
-            ON CONFLICT(guest) DO UPDATE SET
-                last_offer_count=MAX(referral_tgrass_refresh.last_offer_count, excluded.last_offer_count),
-                next_try=excluded.next_try
-        """, (guest, 0 if retry_after else offer_count, int(time.time()) + retry_after if retry_after else 0))
+    def claim_tgrass_refresh(self, guest, cooldown):
+        now = int(time.time())
+        return bool(self.db.execute("""
+            INSERT INTO referral_tgrass_refresh (guest, next_try) VALUES (?, ?)
+            ON CONFLICT(guest) DO UPDATE SET next_try=excluded.next_try
+            WHERE referral_tgrass_refresh.next_try<=?
+        """, (guest, now + cooldown, now)).rowcount)
 
-    def record_referral_offers(self, guest, offered, confirmed, *, excluded_providers=()):
+    def defer_tgrass_refresh(self, guest, delay):
+        self.db.execute("UPDATE referral_tgrass_refresh SET next_try=MAX(next_try, ?) WHERE guest=?",
+                        (int(time.time()) + delay, guest))
+
+    def record_referral_offers(self, guest, offered, confirmed, *, excluded_providers=(), discarded=()):
         with self.transaction():
             for provider, offer in confirmed:
                 self.db.execute("""
                     UPDATE referral_offers SET confirmed=1 WHERE guest=? AND provider=? AND offer=? AND confirmed=0
+                """, (guest, provider, offer))
+            # -1 stores the provider's final rejection and excludes it from future checks.
+            for provider, offer in discarded:
+                self.db.execute("""
+                    UPDATE referral_offers SET confirmed=-1 WHERE guest=? AND provider=? AND offer=? AND confirmed=0
                 """, (guest, provider, offer))
             for provider, offer, resource, url in offered:
                 self.db.execute("""
@@ -338,6 +350,12 @@ class Store:
                 self.db.execute("""
                     UPDATE watches SET status=1, next_try=0 WHERE owner=? AND kind=? AND status=0
                 """, (owner, watched))
+
+    def waiting_watch_owners(self):
+        return [row["owner"] for row in self.db.execute("SELECT DISTINCT owner FROM watches WHERE status=0")]
+
+    def has_gift_watch(self, owner):
+        return self.db.execute("SELECT 1 FROM watches WHERE owner=? AND kind<>'b' LIMIT 1", (owner,)).fetchone() is not None
 
     def watched(self, owner):
         return [row["kind"] for row in self.db.execute(
@@ -484,7 +502,7 @@ class Store:
 
     def channel_posts(self):
         return self.db.execute("""
-            SELECT c.*, o.status, o.owner, o.recipient, o.recipient_label, o.cost, o.min_sponsors,
+            SELECT c.*, o.status, o.owner, o.recipient, o.recipient_label, o.cost, o.min_sponsors, o.gift,
                    m.gift_label, m.owner_label, m.assignee
             FROM order_channel_posts AS c JOIN orders AS o ON o.id=c.order_id
             JOIN manual_orders AS m ON m.order_id=c.order_id
@@ -507,7 +525,7 @@ class Store:
     def order_notices(self):
         return self.db.execute("""
             SELECT n.order_id, n.chat_id, n.event, o.status, o.owner, o.recipient, o.recipient_label,
-                   o.cost, o.min_sponsors, o.stars, m.gift_label, m.owner_label
+                   o.cost, o.min_sponsors, o.stars, o.gift, m.gift_label, m.owner_label
             FROM order_notices AS n JOIN orders AS o ON o.id=n.order_id
             JOIN manual_orders AS m ON m.order_id=n.order_id
             WHERE n.sent=0 AND n.next_try<=? ORDER BY n.rowid LIMIT 12

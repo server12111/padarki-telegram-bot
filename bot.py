@@ -27,6 +27,7 @@ ORDER = re.compile(r"[0-9a-f]{20}")
 REF_LINK = re.compile(r"r_([0-9]{1,16})(?:_(b|ny|(?:15|25|50|100)_[0-9]{1,24}))?")
 PAGE_SIZE = 40
 TGRASS_CHECK_INTERVAL = 300
+TGRASS_REFRESH_INTERVAL = 60
 GIFT_NAMES = {
     "💝": "Сердце", "🎁": "Подарок", "🌹": "Роза", "🎂": "Торт",
     "💐": "Букет", "🚀": "Ракета", "🏆": "Кубок", "💍": "Кольцо",
@@ -65,14 +66,14 @@ class GiftBot:
         if icon:
             data["icon_custom_emoji_id"] = icon
             data["_fallback"] = fallback
-        style = self.cfg[f"color_{key}"]
-        if style != "default":
-            data["style"] = style
+        data["style"] = self.cfg[f"color_{key}"]
         return data
 
     @staticmethod
     def display_button(button, premium):
         clean = {k: v for k, v in button.items() if k != "_fallback"}
+        if clean.setdefault("style", "primary") == "default":
+            del clean["style"]
         if not premium and clean.pop("icon_custom_emoji_id", None) and button.get("_fallback"):
             clean["text"] = f"{button['_fallback']} {clean['text']}"
         return clean
@@ -192,7 +193,7 @@ class GiftBot:
     def back(self, action="menu"):
         return [self.nav("back", f"back:{action}")]
 
-    def menu(self, uid):
+    def menu(self, uid, note=""):
         self.close_sponsor_screen(uid)
         self.store.activate(uid)
         self.store.set_state(uid)
@@ -201,7 +202,8 @@ class GiftBot:
                 [self.nav("gifts", "gifts"), self.nav("refs", "refs")]]
         if uid in self.admins:
             rows.append([button("Админка", "a:home")])
-        self.screen(uid, "menu", self.cfg["welcome"], rows)
+        welcome = self.cfg["welcome"]
+        self.screen(uid, "menu", f"{note}\n\n{welcome}" if note else welcome, rows)
 
     def link(self, uid, target="general"):
         suffix = "" if target == "general" else f"_{target}"
@@ -225,6 +227,11 @@ class GiftBot:
 
     def watch_rules(self, owner):
         return {target: terms(self.cfg, target) for target in self.store.watched(owner)}
+
+    def refresh_gift_watches(self):
+        self.cfg = self.store.settings()
+        for owner in self.store.waiting_watch_owners():
+            self.store.ready_watches(owner, self.watch_rules(owner))
 
     def service_key(self, service):
         return sponsor_key(self.cfg, service)
@@ -263,12 +270,13 @@ class GiftBot:
     def sponsor_services(self):
         return {name: (key, self.cfg[f"limit_{name}"])
                 for name in SERVICES
-                if (key := self.service_key(name)) or self.cfg.get(f"on_{name}", False)}
+                if (key := self.service_key(name))}
 
-    def live_sponsor_report(self, user, enabled, tracked=()):
+    def live_sponsor_report(self, user, enabled, tracked=(), *, verified_rows=()):
         setup = {name: config for name, config in enabled.items()
                  if name != "tgrass" or self.tgrass_ready is not False or self.tgrass_key != config[0]}
-        report = sponsor_report(user, setup, tracked)
+        excluded_ids = sorted({row["resource"][3:] for row in verified_rows if row["resource"].startswith("id:")})
+        report = sponsor_report(user, setup, tracked, excluded_ids=excluded_ids)
         if "tgrass" in enabled and "tgrass" not in setup:
             report.errors.append(SERVICES["tgrass"])
         if "tgrass" in report.unavailable:
@@ -284,25 +292,22 @@ class GiftBot:
             self.tgrass_probe = None
         return report
 
-    def next_tgrass_offers(self, user, configuration, report, verified_rows):
+    def refresh_tgrass_sponsors(self, user, configuration, report, verified_rows):
         if "tgrass" not in report.responded:
-            return ()
-        verified_tgrass = [row for row in verified_rows if row["provider"] == "tgrass"]
-        if report.pending_offers(verified=verified_tgrass, provider="tgrass"):
-            return ()
+            return None
+        if report.pending_offers(verified=verified_rows, provider="tgrass"):
+            return None
         uid = user["id"]
-        offer_count = self.store.tgrass_refresh_due(uid)
-        if not offer_count:
-            return ()
+        if not self.store.claim_tgrass_refresh(uid, TGRASS_REFRESH_INTERVAL):
+            return None
         try:
             reset_tgrass_offers(uid, configuration[0])
         except ApiError as error:
-            delay = error.retry_after if error.code == 429 and error.retry_after else 60
-            self.store.settle_tgrass_refresh(uid, offer_count, retry_after=delay)
+            if error.retry_after:
+                self.store.defer_tgrass_refresh(uid, error.retry_after)
             LOG.info("Не удалось обновить задания Tgrass (%s)", error)
-            return ()
-        self.store.settle_tgrass_refresh(uid, offer_count)
-        return self.live_sponsor_report(user, {"tgrass": configuration}).offers
+            return None
+        return self.live_sponsor_report(user, {"tgrass": configuration}, verified_rows=verified_rows)
 
     @staticmethod
     def sponsor_rows(offers):
@@ -326,7 +331,8 @@ class GiftBot:
             return
         enabled = self.sponsor_services()
         tracked = [row for row in self.store.referral_offers(uid) if row["provider"] in enabled]
-        report = self.live_sponsor_report(user, enabled, tracked if checked else ())
+        previously_verified = self.store.referral_offers(uid, confirmed=True)
+        report = self.live_sponsor_report(user, enabled, tracked if checked else (), verified_rows=previously_verified)
         blocked = {name for name, label in SERVICES.items() if label in report.restricted}
         tracked = [row for row in tracked if row["provider"] not in blocked]
         tracked_keys = {(row["provider"], row["offer"]) for row in tracked}
@@ -334,9 +340,13 @@ class GiftBot:
         if checked:
             missing = [row for row in tracked if (row["provider"], row["offer"]) not in confirmed]
             confirmed.update(confirm_telegram_memberships(self.tg, uid, missing))
-        verified = self.store.record_referral_offers(uid, (), confirmed, excluded_providers=blocked)
+        verified = self.store.record_referral_offers(uid, (), confirmed, excluded_providers=blocked,
+                                                     discarded=report.discarded)
         verified_rows = [row for row in self.store.referral_offers(uid, confirmed=True)
                          if row["provider"] in SERVICES and row["provider"] not in blocked]
+        if "piarflow" in enabled:
+            discarded = self.store.discarded_piarflow_offers(uid)
+            report.offers = [item for item in report.offers if item.provider != "piarflow" or item.key not in discarded]
         pending = report.pending_offers(verified=verified_rows)
         errors = report.errors
         restricted = report.restricted
@@ -350,13 +360,17 @@ class GiftBot:
             self.close_sponsor_screen(uid, edit_message_id)
             if checked:
                 self.custom_action(uid, "check")
-            self.menu(uid)
+            self.menu(uid, "Приглашение засчитано.")
             return
         additional = ()
-        if checked and "tgrass" in enabled:
-            additional = self.next_tgrass_offers(user, enabled["tgrass"], report, verified_rows)
-            if additional:
+        if verified < minimum and "tgrass" in enabled:
+            refreshed = self.refresh_tgrass_sponsors(user, enabled["tgrass"], report, verified_rows)
+            if refreshed is not None:
+                additional = refreshed.offers
                 pending = report.pending_offers(verified=verified_rows, additional=additional)
+                errors = [*errors, *refreshed.errors]
+                restricted = [*restricted, *refreshed.restricted]
+                deferred = bool(errors or restricted)
         progress = f"\n\nДля зачёта приглашения подтверждено подписок: {verified}/{minimum}."
         if minimum > verified and checked and not deferred:
             self.store.queue_ref_event(
@@ -365,15 +379,21 @@ class GiftBot:
             )
         if restricted and not pending and not errors and not (enabled.keys() - blocked):
             names = ", ".join(restricted)
-            self.show_sponsor_screen(uid, f"{names} не выдал задания для этого аккаунта. "
-                                     "Приглашение пока не засчитано." + progress,
+            self.show_sponsor_screen(uid, f"{names} не выдал задания для этого аккаунта." + progress,
                                      [self.back()], legacy_message_id=edit_message_id)
             return
         rows = self.sponsor_rows(pending)
-        rows.append([self.nav("check", "go:ref_entry")])
-        message = self.cfg["sponsor_text"] if pending else "Проверка подписки временно недоступна." if errors else (
-            "Сейчас нет доступных спонсоров. Приглашение пока не засчитано. "
-            "Нажми «Проверить подписку» позже.")
+        rows.append([self.nav("check", "go:ref_entry") if pending else
+                     self.nav("check", "go:ref_entry", text="Обновить задания")])
+        if pending:
+            message = self.cfg["sponsor_text"]
+        elif not enabled:
+            message = "В боте пока не настроены сервисы подписок. Приглашение ждёт проверки."
+        elif errors:
+            message = "Проверка подписки временно недоступна."
+        else:
+            message = ("Сервисы пока не выдали новые задания. "
+                       "Нажми «Обновить задания», чтобы снова запросить спонсоров.")
         if pending and deferred:
             message += "\n\nЧасть спонсоров сейчас недоступна."
         rows.append(self.back())
@@ -437,7 +457,7 @@ class GiftBot:
             return False
         self.store.watch(uid, target)
         special = SPECIAL.get(kind)
-        rows = [self.share(uid, target), self.back()] if special else [self.back("gifts")]
+        rows = [self.share(uid, target), self.back() if special else self.back(f"gifts_at:{kind}")]
         heading = special[1] if special else f"{self.gift_icon(gift)} {title(self.cfg, target)}"
         self.screen(uid, special[2] if special else "gift",
                     f"{heading}\n\nПриглашения: {available}/{cost} · осталось {cost - available}\n"
@@ -456,14 +476,31 @@ class GiftBot:
                         self.saving_choices("ny"), self.back(),
                     ], gift_id=gift_id)
 
-    def gift_list(self, uid, page=0):
+    def catalog_gifts(self, price=None):
         disabled = {*self.cfg["excluded_gifts"], *(self.cfg[key] for key, _, _ in SPECIAL.values())}
         prices = self.cfg["enabled_prices"]
-        options = sorted(
+        return sorted(
             (gift for gift in self.catalog().values()
-             if gift["star_count"] in prices and gift["id"] not in disabled and self.gift_icon(gift) != "🧸"),
-            key=lambda gift: gift["star_count"],
+             if gift["star_count"] in prices and (price is None or gift["star_count"] == price)
+             and gift["id"] not in disabled and self.gift_icon(gift) != "🧸"),
+            key=lambda gift: (gift["star_count"], gift["id"]),
         )
+
+    def watch_first_gift(self, uid):
+        if self.store.has_gift_watch(uid):
+            return
+        try:
+            gifts = self.catalog_gifts()
+        except ApiError as error:
+            LOG.warning("Не удалось проверить каталог для приглашений (%s)", error)
+            return
+        target = target_for(str(gifts[0]["star_count"]), gifts[0]["id"]) if gifts else "ny"
+        self.store.watch(uid, target)
+        self.store.ready_watches(uid, self.watch_rules(uid))
+
+    def gift_list(self, uid, page=0, price=None):
+        options = self.catalog_gifts(price)
+        action = f"gifts_at:{price}" if price is not None else "gifts"
         page = min(page, max(0, (len(options) - 1) // PAGE_SIZE))
         block = options[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
         buttons = []
@@ -475,13 +512,15 @@ class GiftBot:
         pages = []
         if page:
             icon, fallback = BUTTON_ICONS["back"]
-            pages.append(button("Назад", f"gifts:{page - 1}", icon=icon, fallback=fallback))
+            pages.append(button("Назад", f"{action}:{page - 1}", icon=icon, fallback=fallback))
         if (page + 1) * PAGE_SIZE < len(options):
             icon, fallback = BUTTON_ICONS["next"]
-            pages.append(button("Дальше", f"gifts:{page + 1}", icon=icon, fallback=fallback))
+            pages.append(button("Дальше", f"{action}:{page + 1}", icon=icon, fallback=fallback))
         if pages:
             rows.append(pages)
-        self.screen(uid, "gifts", "Выбери подарок." if block else "Подарки пока недоступны.", [*rows, self.back()])
+        heading = f"Выбери подарок за {price} ⭐." if price is not None else "Выбери подарок."
+        self.screen(uid, "gifts", heading if block else "Подарки пока недоступны.",
+                    [*rows, self.back("gifts" if price is not None else "menu")])
 
     def gift_choice(self, uid, kind, gift_id):
         gift = self.allowed_gift(kind, gift_id)
@@ -497,7 +536,7 @@ class GiftBot:
         self.screen(uid, "gift", f"{self.gift_icon(gift)} {title(self.cfg, target)} доступен\n\n"
                   f"Нужно приглашений: {cost} · подписок от каждого: {minimum}\n\n"
                   f"Ссылка для этого подарка\n{self.link(uid, target)}", [
-            self.saving_choices(target),
+            *self.reward_rows(target),
             self.back("gifts"),
         ], gift_id=gift_id)
 
@@ -508,15 +547,41 @@ class GiftBot:
             action = f"withdraw:{target}"
         return [self.nav("keep_saving", f"keep:{target}"), self.nav("withdraw", action)]
 
+    def reward_rows(self, target):
+        rows = [self.saving_choices(target)]
+        kind, gift_id = target_parts(target)
+        if kind in TIERS and any(gift["id"] != gift_id for gift in self.catalog_gifts(int(kind))):
+            rows.append([button(f"Другой подарок за {kind} ⭐", f"gifts_at:{kind}")])
+        return rows
+
     def keep_saving(self, uid, target):
         kind, gift_id = target_parts(target)
-        if kind != "ny" and (kind not in TIERS or not valid_id(gift_id)):
-            target = "general"
-        _, minimum = terms(self.cfg, target)
+        current_cost, _ = terms(self.cfg, target)
+        gifts = self.catalog_gifts()
+        if kind in TIERS and valid_id(gift_id):
+            gifts = [gift for gift in gifts if gift["star_count"] > int(kind)]
+        elif kind == "ny":
+            gifts = [gift for gift in gifts
+                     if terms(self.cfg, target_for(str(gift["star_count"]), gift["id"]))[0] > current_cost]
+        if not gifts:
+            _, available = self.store.balance(uid)
+            self.screen(uid, "keep_saving", f"Доступно приглашений: {available}.\n\n"
+                        "Можно выбрать подарок из каталога или продолжить приглашать друзей.",
+                        [self.share(uid), [self.nav("gifts", "gifts")], self.back()])
+            return
+        gift = gifts[0]
+        next_kind = str(gift["star_count"])
+        next_target = target_for(next_kind, gift["id"])
+        cost, minimum = terms(self.cfg, next_target)
         _, available = self.store.balance(uid, minimum)
-        self.screen(uid, "keep_saving", f"Можешь продолжить копить. Доступно приглашений: {available}.\n\n"
-                    f"Твоя ссылка\n{self.link(uid, target)}",
-                    [self.share(uid, target), [self.nav("gifts", "gifts")], self.back()])
+        if available >= cost:
+            self.gift_choice(uid, next_kind, gift["id"])
+            return
+        self.store.watch(uid, next_target)
+        self.screen(uid, "keep_saving", f"Следующий подарок · {self.gift_name(gift)} за {next_kind} ⭐\n\n"
+                    f"Приглашения: {available}/{cost} · осталось {cost - available}\n"
+                    f"Подписок от каждого друга: {minimum}\n\nТвоя ссылка\n{self.link(uid, next_target)}",
+                    [self.share(uid, next_target), [self.nav("gifts", "gifts")], self.back()])
 
     def withdraw_gift(self, uid, target):
         kind, gift_id = target_parts(target)
@@ -652,6 +717,8 @@ class GiftBot:
                     f"Статус: {status}")
             rows = []
             if audience == "admin":
+                if valid_id(post["gift"]):
+                    text += f"\nID подарка: {post['gift']}"
                 text += (f"\nЗаказал: {post['owner_label']}\nПриглашения: {post['cost']}"
                          f" · подписок от каждого: {post['min_sponsors']}")
                 if post["status"] == "manual":
@@ -667,7 +734,7 @@ class GiftBot:
                 delay = 0
                 if error.code == 429:
                     delay = error.retry_after or 30
-                elif error.uncertain and post["message_id"]:
+                elif error.uncertain:
                     delay = 60
                 LOG.warning("Канал заявки %s (%s): %s", oid[:8], audience, error)
                 self.store.settle_channel_post(oid, audience, retry_after=delay)
@@ -687,6 +754,8 @@ class GiftBot:
                         f"Получатель: {event['recipient_label']}\nTelegram ID: {event['recipient']}\n"
                         f"Заказал: {event['owner_label']}\nПриглашения: {event['cost']} · "
                         f"подписок от каждого: {event['min_sponsors']}")
+                if valid_id(event["gift"]):
+                    text += f"\nID подарка: {event['gift']}"
                 rows = [[button("Открыть заявку", f"a:order:{order_id}", "primary")]]
             elif kind == "sent":
                 text = f"Администратор выдал подарок «{event['gift_label']}».\nПолучатель: {event['recipient_label']}"
@@ -708,6 +777,8 @@ class GiftBot:
                     delay = 60
             self.store.settle_order_notice(order_id, chat_id, kind, retry_after=delay)
         for event in self.store.referral_events():
+            if event["event"] == "credited" and event["target"] == "general":
+                self.watch_first_gift(event["owner"])
             rows = [[self.gift_action(event["target"])]] if event["event"] == "credited" else None
             try:
                 self.send(event["owner"], event["text"], rows)
@@ -725,9 +796,16 @@ class GiftBot:
             if not cost or self.store.balance(uid, minimum)[1] < cost:
                 self.store.settle_notice(uid, target, reset=True)
                 continue
-            message = f"🎉 Приглашений достаточно для подарка «{title(self.cfg, target)}» · {cost}/{cost}."
             try:
-                self.send(uid, message, [self.saving_choices(target)])
+                kind, gift_id = target_parts(target)
+                gift = self.allowed_gift(kind, gift_id) if kind in TIERS and gift_id else None
+                if kind in TIERS and gift_id and not gift:
+                    self.send(uid, f"Ты накопил {cost} приглашений. Этот подарок уже недоступен. "
+                              "Можно выбрать другой в каталоге.", [[self.nav("gifts", "gifts")]])
+                else:
+                    name = self.gift_name(gift) if gift else title(self.cfg, target)
+                    self.send(uid, f"🎉 Приглашений достаточно для подарка «{name}» · {cost}/{cost}.",
+                              self.reward_rows(target))
             except ApiError as error:
                 self.store.settle_notice(uid, target, retry=error.uncertain or error.code == 429)
             else:
@@ -758,6 +836,10 @@ class GiftBot:
         elif cmd == "gifts":
             if not args or (args.isdecimal() and len(args) <= 3):
                 self.gift_list(uid, int(args or 0))
+        elif cmd == "gifts_at":
+            price, _, page = args.partition(":")
+            if price in TIERS and (not page or (page.isdecimal() and len(page) <= 3)):
+                self.gift_list(uid, int(page or 0), int(price))
         elif cmd in {"gift", "self", "friend"}:
             kind, _, gift_id = args.partition(":")
             if kind not in TIERS or not valid_id(gift_id):
@@ -866,9 +948,16 @@ class GiftBot:
             self.store.cancel(uid)
             if state.get("type") == "friend":
                 self.send(uid, "Выбор получателя закрыт.", remove=True)
-            referral = self.store.pending_referral(uid) if invited else None
-            if referral and referral["owner"] == inviter:
+            referral = self.store.referral(uid) if invited else None
+            if referral and not referral["credited"]:
                 self.check_referral(user)
+            elif invited and inviter == uid:
+                self.menu(uid, "Открой эту ссылку с аккаунта друга, который ещё не запускал бота.")
+            elif referral:
+                self.menu(uid, "Приглашение для этого аккаунта уже засчитано.")
+            elif invited:
+                self.menu(uid, "Приглашение засчитывается при первом запуске бота по ссылке пользователя, "
+                               "который уже открыл бота.")
             else:
                 self.menu(uid)
         elif state.get("type") == "admin" and uid in self.admins:

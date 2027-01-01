@@ -6,7 +6,7 @@ from settings import BUTTON_ICONS
 from storage import Store
 
 LOG = logging.getLogger("padarki.broadcast")
-OPT_OUT = {"inline_keyboard": [[{"text": "Отключить рассылку", "callback_data": "mail:off"}]]}
+OPT_OUT = {"inline_keyboard": [[{"text": "Отключить рассылку", "callback_data": "mail:off", "style": "primary"}]]}
 PREMIUM_OPT_OUT = {"inline_keyboard": [[{
     **OPT_OUT["inline_keyboard"][0][0], "icon_custom_emoji_id": BUTTON_ICONS["cancel"][0],
 }]]}
